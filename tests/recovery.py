@@ -434,7 +434,7 @@ def run(args, directory, stack):
     two = next(node for node in nodes if node is not active)
     two.kill()
     survivor = active
-    replacement = start_node("replacement", 4, args.remote_node and two.node_id - 1)
+    replacement = start_node("replacement", 4, two.node_id - 1)
     survivor.admin("replace", {"failed": two.node_id, "new_id": 4, "address": origin(replacement.internal)})
     other = next(node for node in nodes if node is not survivor and node is not two)
     other.kill()
@@ -455,7 +455,17 @@ def run(args, directory, stack):
     assert pending | {server.held, dlq_jobs[0][1]} <= {r["id"] for r in history_rows}
     assert all(row["outcome"] in {"delivered", "dead_lettered"} for row in history_rows)
     assert {"default"} == {g["Name"] for g in restored.client.list_schedule_groups()["ScheduleGroups"]}
-    print("Online backup restored the committed history with original IDs into a fresh data directory", flush=True)
+    restored.kill()
+    fresh = [Node(args.binary, directory, config, f"restored-{i}", i) for i in (11, 12, 13)]
+    for node in fresh:
+        stack.callback(node.kill)
+        subprocess.run([args.binary,"restore","--data-dir",str(node.directory),"--input",str(backup)], check=True)
+        node.start()
+    fresh[0].admin("initialize", {node.node_id: origin(node.internal) for node in fresh})
+    fresh_leader = leader(fresh)
+    assert history(fresh_leader.public) == history_rows
+    assert not sqs.receive_message(QueueUrl=jobs_url, WaitTimeSeconds=1).get("Messages")
+    print("Online backup restored the original history in standalone mode and in a fresh three-voter cluster", flush=True)
 
 
 def main():
