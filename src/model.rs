@@ -1,0 +1,483 @@
+use crate::{auth, expression::Expression};
+use anyhow::{Result, ensure};
+use serde::{Deserialize, Serialize};
+use std::collections::{BTreeMap, BTreeSet};
+use uuid::Uuid;
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Config {
+    pub region: String,
+    pub account_id: String,
+    pub principals: BTreeMap<String, Principal>,
+    pub roles: BTreeMap<String, Role>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Principal {
+    pub secret_key: String,
+    pub roles: BTreeSet<String>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Role {
+    pub credentials: QueueCredentials,
+    pub queues: BTreeMap<String, Queue>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct QueueCredentials {
+    pub access_key: String,
+    pub secret_key: String,
+    pub session_token: Option<String>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Queue {
+    pub url: String,
+    #[serde(default)]
+    pub content_based_deduplication: bool,
+}
+
+impl Config {
+    pub fn validate(&self) -> Result<()> {
+        ensure!(
+            !self.region.is_empty()
+                && self
+                    .region
+                    .bytes()
+                    .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-'),
+            "invalid region"
+        );
+        ensure!(
+            is_account(&self.account_id),
+            "account_id must contain 12 digits"
+        );
+        ensure!(
+            !self.principals.is_empty(),
+            "at least one principal is required"
+        );
+        for (key, principal) in &self.principals {
+            ensure!(
+                valid_access_key(key) && !principal.secret_key.is_empty(),
+                "invalid Scheduler credentials"
+            );
+            ensure!(
+                principal
+                    .roles
+                    .iter()
+                    .all(|role| self.roles.contains_key(role)),
+                "principal references unknown role"
+            );
+        }
+        for (arn, role) in &self.roles {
+            ensure!(valid_role(arn), "invalid role ARN");
+            ensure!(
+                valid_access_key(&role.credentials.access_key)
+                    && !role.credentials.secret_key.is_empty(),
+                "invalid SQS credentials"
+            );
+            for (arn, q) in &role.queues {
+                let (region, account, name) = queue_arn(arn)?;
+                let url = reqwest::Url::parse(&q.url)?;
+                ensure!(
+                    matches!(url.scheme(), "http" | "https")
+                        && url.host().is_some()
+                        && url.username().is_empty()
+                        && url.password().is_none()
+                        && url.query().is_none()
+                        && url.fragment().is_none(),
+                    "invalid queue URL"
+                );
+                let suffix = format!("/{account}/{name}");
+                ensure!(
+                    url.path().ends_with(&suffix),
+                    "queue URL must end in its ARN's /account/name"
+                );
+                ensure!(!region.is_empty(), "invalid queue region");
+                ensure!(
+                    !q.content_based_deduplication || name.ends_with(".fifo"),
+                    "content-based deduplication requires FIFO"
+                );
+            }
+        }
+        Ok(())
+    }
+
+    pub fn schedule_arn_prefix(&self) -> String {
+        format!(
+            "arn:aws:scheduler:{}:{}:schedule",
+            self.region, self.account_id
+        )
+    }
+
+    pub fn group_arn(&self, name: &str) -> String {
+        format!("{}-group/{name}", self.schedule_arn_prefix())
+    }
+
+    pub fn authorize(&self, access: &str, target: &Target) -> Result<()> {
+        let role = &target.role_arn;
+        ensure!(
+            self.principals[access].roles.contains(role),
+            "execution role is not granted to this credential"
+        );
+        let queues = &self.roles[role].queues;
+        let queue = queues
+            .get(&target.arn)
+            .ok_or_else(|| anyhow::anyhow!("target queue is not granted to this execution role"))?;
+        if target.arn.ends_with(".fifo") {
+            ensure!(
+                queue.content_based_deduplication,
+                "FIFO target requires content-based deduplication"
+            );
+        }
+        if let Some(dlq) = &target.dead_letter_config {
+            ensure!(
+                queues.contains_key(&dlq.arn),
+                "dead-letter queue is not granted to this execution role"
+            );
+        }
+        Ok(())
+    }
+}
+
+fn valid_access_key(value: &str) -> bool {
+    !value.is_empty()
+        && value
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-')
+}
+
+fn is_account(s: &str) -> bool {
+    s.len() == 12 && s.bytes().all(|b| b.is_ascii_digit())
+}
+
+fn valid_role(arn: &str) -> bool {
+    let Some((account, role)) = arn
+        .strip_prefix("arn:aws:iam::")
+        .and_then(|a| a.split_once(":role/"))
+    else {
+        return false;
+    };
+    is_account(account)
+        && !role.is_empty()
+        && role
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b"/_+=,.@-".contains(&b))
+}
+
+pub fn queue_arn(arn: &str) -> Result<(&str, &str, &str)> {
+    let segments: Vec<_> = arn.split(':').collect();
+    let ["arn", "aws", "sqs", region, account, name] = segments.as_slice() else {
+        anyhow::bail!("only templated SQS queue ARNs are supported")
+    };
+    let short = name.strip_suffix(".fifo").unwrap_or(name);
+    ensure!(
+        !region.is_empty()
+            && region
+                .bytes()
+                .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-')
+            && is_account(account)
+            && !short.is_empty()
+            && name.len() <= 80
+            && short
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_'),
+        "invalid SQS queue ARN"
+    );
+    Ok((region, account, name))
+}
+
+pub fn valid_name(name: &str) -> bool {
+    !name.is_empty()
+        && name.len() <= 64
+        && name
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b"-_.".contains(&b))
+}
+
+pub fn default_group() -> String {
+    "default".to_owned()
+}
+fn default_timezone() -> String {
+    "UTC".to_owned()
+}
+
+#[derive(Clone, Copy, Deserialize, Serialize, PartialEq, Eq)]
+#[serde(rename_all = "UPPERCASE")]
+pub enum State {
+    Enabled,
+    Disabled,
+}
+
+#[derive(Clone, Copy, Default, Deserialize, Serialize, PartialEq, Eq)]
+#[serde(rename_all = "UPPERCASE")]
+pub enum Completion {
+    #[default]
+    None,
+    Delete,
+}
+
+#[derive(Clone, Deserialize, Serialize)]
+#[serde(rename_all = "PascalCase", deny_unknown_fields)]
+pub struct Definition {
+    #[serde(default)]
+    pub action_after_completion: Completion,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub description: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub end_date: Option<f64>,
+    pub flexible_time_window: Window,
+    #[serde(default = "default_group")]
+    pub group_name: String,
+    pub schedule_expression: String,
+    #[serde(default = "default_timezone")]
+    pub schedule_expression_timezone: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub start_date: Option<f64>,
+    #[serde(default = "enabled")]
+    pub state: State,
+    pub target: Target,
+}
+
+fn enabled() -> State {
+    State::Enabled
+}
+
+#[derive(Clone, Deserialize, Serialize)]
+#[serde(rename_all = "PascalCase", deny_unknown_fields)]
+pub struct Window {
+    pub mode: Mode,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub maximum_window_in_minutes: Option<u32>,
+}
+
+#[derive(Clone, Copy, Deserialize, Serialize)]
+#[serde(rename_all = "UPPERCASE")]
+pub enum Mode {
+    Off,
+    Flexible,
+}
+
+#[derive(Clone, Deserialize, Serialize)]
+#[serde(rename_all = "PascalCase", deny_unknown_fields)]
+pub struct Target {
+    pub arn: String,
+    pub role_arn: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub input: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub sqs_parameters: Option<SqsParameters>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub dead_letter_config: Option<DeadLetterConfig>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub retry_policy: Option<RetryPolicy>,
+}
+
+#[derive(Clone, Deserialize, Serialize)]
+#[serde(rename_all = "PascalCase", deny_unknown_fields)]
+pub struct SqsParameters {
+    pub message_group_id: Option<String>,
+}
+
+#[derive(Clone, Deserialize, Serialize)]
+#[serde(rename_all = "PascalCase", deny_unknown_fields)]
+pub struct DeadLetterConfig {
+    pub arn: String,
+}
+
+#[derive(Clone, Copy, Deserialize, Serialize)]
+#[serde(rename_all = "PascalCase", deny_unknown_fields)]
+pub struct RetryPolicy {
+    #[serde(default = "default_age")]
+    pub maximum_event_age_in_seconds: u32,
+    #[serde(default = "default_retries")]
+    pub maximum_retry_attempts: u32,
+}
+
+fn default_age() -> u32 {
+    86400
+}
+fn default_retries() -> u32 {
+    185
+}
+impl Default for RetryPolicy {
+    fn default() -> Self {
+        Self {
+            maximum_event_age_in_seconds: default_age(),
+            maximum_retry_attempts: default_retries(),
+        }
+    }
+}
+
+pub fn unix_millis(seconds: f64) -> i64 {
+    (seconds * 1000.0).round() as i64
+}
+pub fn unix_seconds(ms: i64) -> f64 {
+    ms as f64 / 1000.0
+}
+pub fn now() -> i64 {
+    chrono::Utc::now().timestamp_millis()
+}
+
+impl Definition {
+    pub fn validate(&self) -> Result<()> {
+        ensure!(valid_name(&self.group_name), "invalid schedule group name");
+        ensure!(
+            self.description
+                .as_ref()
+                .is_none_or(|d| d.chars().count() <= 512),
+            "description exceeds 512 characters"
+        );
+        ensure!(
+            (1..=50).contains(&self.schedule_expression_timezone.len()),
+            "invalid timezone length"
+        );
+        self.expression()?;
+        for date in [self.start_date, self.end_date].into_iter().flatten() {
+            ensure!(
+                (0.0..7_258_118_400.0).contains(&date),
+                "schedule bounds must be between 1970 and 2199"
+            );
+        }
+        if let (Some(start), Some(end)) = (self.start_date, self.end_date) {
+            ensure!(start <= end, "StartDate is later than EndDate");
+        }
+        match (
+            self.flexible_time_window.mode,
+            self.flexible_time_window.maximum_window_in_minutes,
+        ) {
+            (Mode::Off, None) | (Mode::Flexible, Some(1..=1440)) => {}
+            _ => anyhow::bail!("OFF takes no maximum window, FLEXIBLE requires 1–1440 minutes"),
+        }
+        self.target.validate()
+    }
+
+    pub fn expression(&self) -> Result<Expression> {
+        let timezone = self
+            .schedule_expression_timezone
+            .parse()
+            .map_err(|_| anyhow::anyhow!("unknown IANA timezone"))?;
+        Expression::parse(&self.schedule_expression, timezone)
+    }
+
+    pub fn anchor(&self, now: i64) -> i64 {
+        let start = self.start_date.map(unix_millis);
+        if self.schedule_expression.starts_with("cron(") {
+            // Use the configured lower bound if present; do not materialize before creation.
+            start.unwrap_or(now)
+        } else {
+            start.unwrap_or(now).max(0)
+        }
+    }
+}
+
+impl Target {
+    fn validate(&self) -> Result<()> {
+        let (_, _, queue) = queue_arn(&self.arn)?;
+        ensure!(valid_role(&self.role_arn), "invalid RoleArn");
+        let is_fifo = queue.ends_with(".fifo");
+        match self
+            .sqs_parameters
+            .as_ref()
+            .and_then(|p| p.message_group_id.as_ref())
+        {
+            Some(id) => ensure!(
+                is_fifo
+                    && (1..=128).contains(&id.len())
+                    && id.bytes().all(|b| b.is_ascii_graphic()),
+                "SqsParameters.MessageGroupId requires FIFO and 1–128 ASCII letters, digits or punctuation"
+            ),
+            None => ensure!(
+                !is_fifo,
+                "FIFO target requires SqsParameters.MessageGroupId"
+            ),
+        }
+        if let Some(input) = &self.input {
+            ensure!(
+                (1..=262_144).contains(&input.len()),
+                "SQS Input must contain 1–262144 bytes"
+            );
+            ensure!(input.chars().all(|c| matches!(c, '\x09' | '\x0a' | '\x0d' | '\u{20}'..='\u{d7ff}' | '\u{e000}'..='\u{fffd}' | '\u{10000}'..='\u{10ffff}')), "SQS Input contains invalid characters");
+        }
+        if let Some(dlq) = &self.dead_letter_config {
+            queue_arn(&dlq.arn)?;
+            ensure!(
+                !dlq.arn.ends_with(".fifo") && dlq.arn != self.arn,
+                "dead-letter queue must be a separate SQS Standard queue"
+            );
+        }
+        if let Some(policy) = self.retry_policy {
+            ensure!(
+                (60..=86400).contains(&policy.maximum_event_age_in_seconds)
+                    && policy.maximum_retry_attempts <= 185,
+                "retry age must be 60–86400 seconds and maximum retries 0–185"
+            );
+        }
+        Ok(())
+    }
+}
+
+#[derive(Clone, Deserialize, Serialize)]
+pub struct Schedule {
+    pub arn: String,
+    pub name: String,
+    pub definition: Definition,
+    pub created: i64,
+    pub modified: i64,
+    pub revision: Uuid,
+    pub anchor: i64,
+}
+
+#[derive(Deserialize, Serialize)]
+pub struct Tag {
+    #[serde(rename = "Key")]
+    pub key: String,
+    #[serde(rename = "Value")]
+    pub value: String,
+}
+
+pub fn tags_valid(tags: &[Tag]) -> bool {
+    let mut keys = BTreeSet::new();
+    tags.len() <= 50
+        && tags
+            .iter()
+            .all(|t| tag_key_valid(&t.key) && t.value.chars().count() <= 256 && keys.insert(&t.key))
+}
+
+pub fn tag_key_valid(key: &str) -> bool {
+    (1..=128).contains(&key.chars().count()) && !key.to_ascii_lowercase().starts_with("aws:")
+}
+
+pub fn occurrence_id(revision: Uuid, scheduled: i64) -> String {
+    let hash = auth::digest(format!("{revision}/{scheduled}").as_bytes());
+    format!(
+        "{}-{}-{}-{}-{}",
+        &hash[..8],
+        &hash[8..12],
+        &hash[12..16],
+        &hash[16..20],
+        &hash[20..32]
+    )
+}
+
+pub fn first_delivery(id: &str, scheduled: i64, definition: &Definition) -> i64 {
+    let maximum = definition
+        .flexible_time_window
+        .maximum_window_in_minutes
+        .unwrap_or(0) as i64
+        * 60_000;
+    let seed = u64::from_str_radix(&id[..8], 16).expect("occurrence id is hexadecimal");
+    let age = i64::from(
+        definition
+            .target
+            .retry_policy
+            .unwrap_or_default()
+            .maximum_event_age_in_seconds,
+    ) * 1000;
+    scheduled + (seed % (maximum.min(age - 1000) + 1) as u64) as i64
+}
