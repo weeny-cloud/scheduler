@@ -25,10 +25,10 @@ def archive(binary, target, output):
                                  for p in metadata["packages"] if p["source"] is not None)) + "\n"
     source = Path(__file__).resolve().parent.parent
     entries = {"weeny-scheduler": binary, "LICENSE": source / "LICENSE", "README.md": source / "README.md"}
-    for directory in ("docs", "packaging"):
-        for path in sorted((source / directory).iterdir()):
-            if path.is_file():
-                entries[f"{directory}/{path.name}"] = path
+    for directory in ("bench", "docs", "packaging", "tests"):
+        for path in sorted((source / directory).rglob("*")):
+            if path.is_file() and "__pycache__" not in path.parts:
+                entries[path.relative_to(source).as_posix()] = path
     output.parent.mkdir(exist_ok=True, parents=True)
     with output.open("wb") as raw, gzip.GzipFile(filename="", fileobj=raw, mode="wb", mtime=0) as zipped:
         with tarfile.open(fileobj=zipped, mode="w", format=tarfile.PAX_FORMAT) as archive_file:

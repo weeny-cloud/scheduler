@@ -487,6 +487,13 @@ def main():
         except ValueError:
             parser.error("provide three distinct USER@HOST,IPV4 nodes and a reachable IPv4 --fixture-host")
 
+    if args.remote_node:
+        boots = {subprocess.check_output([
+            "ssh", "-o", "BatchMode=yes", "--", host, "cat /proc/sys/kernel/random/boot_id",
+        ], text=True, timeout=30).strip() for host, _ in args.remote_node}
+        if len(boots) != 3 or "" in boots:
+            parser.error("the specified nodes must have three distinct Linux boot identities")
+        print("Verified three distinct Linux boot identities for the remote voters", flush=True)
     with tempfile.TemporaryDirectory(prefix="scheduler-proof-") as location:
         directory = Path(location)
         try:

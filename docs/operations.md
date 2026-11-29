@@ -5,7 +5,7 @@
 Use a persistent Linux server with local SSD-backed storage and a static private address if it will join a cluster. Install the Linux executable on a Weeny server you control over SSH. On each box, install the service and put the filled-in configuration in a root-controlled directory.
 
 ```sh
-sudo useradd --system --no-create-home --shell /usr/sbin/nologin weeny-scheduler
+sudo useradd --system --user-group --no-create-home --shell /usr/sbin/nologin weeny-scheduler
 sudo install -m 0755 weeny-scheduler /usr/local/bin/weeny-scheduler
 sudo install -d -m 0750 -o root -g weeny-scheduler /etc/weeny-scheduler
 sudo install -m 0640 -o root -g weeny-scheduler scheduler.json /etc/weeny-scheduler/config.json
@@ -38,7 +38,7 @@ Configure a load balancer using active `GET /readyz` checks against all three cl
 
 Each enabled schedule stores its next nominal due time. On restart, Scheduler walks missed occurrences in chronological order through the present, retaining a run-history row even when the target's event-age limit has elapsed. Expired work goes to the configured DLQ or records an expired outcome. Disabling a schedule stops new occurrences while disabled. When re-enabled, it starts from the current time at the original rate phase where possible. Materialized jobs keep their captured target after changes, disable, or deletion. Changing the timing definition replaces its cursor. `ActionAfterCompletion: DELETE` removes an exhausted schedule after its last captured run reaches a terminal state.
 
-The first retry waits roughly one second, then backs off exponentially up to 60 seconds plus jitter, bounded by event age. The retry budget excludes the first target attempt. Permanent rejection goes directly to the DLQ if configured. The DLQ gets its own 24-hour age limit and up to 12 attempts. A leased send left over after a crash becomes `unknown` after its 15-second lease expires. A retry can duplicate a send if SQS accepted it. `dead_letter_failed` preserves the exhausted outcome in history. History is retained indefinitely in this version. Size disks and backup windows accordingly.
+The first retry waits roughly one second, then backs off exponentially up to 60 seconds plus jitter, bounded by event age. The retry budget excludes the first target attempt. Permanent rejection goes directly to the DLQ if configured. The DLQ gets its own 24-hour age limit and up to 12 attempts. A leased send left over after a crash becomes `unknown` after its 15-second lease expires. A retry can duplicate a send if SQS accepted it. `dead_letter_failed` preserves the exhausted outcome in history. History is retained indefinitely in this version. Raft snapshot building temporarily holds the application state in memory. Size memory, disks and backup windows for the retained history.
 
 ## Backup and restore
 

@@ -167,7 +167,7 @@ def benchmark(args):
     result = {
         "backend": args.backend, "offered": args.count, "payload_bytes": args.bytes,
         "accepted_unique": len(first), "physical_messages_observed": len(rows),
-        "p99_scheduled_to_accepted_ms": percentile([r["latency_ms"] for r in adjusted], .99),
+        "p99_scheduled_to_accepted_ms": percentile([r["latency_ms"] for r in adjusted], .99) if len(first) == args.count else None,
         "fault_started_ms": fault_start_ms,
         "fault_restore_requested_ms": restore_ms,
         "fault_to_last_accept_ms": recovery - fault_start_ms if fault_start_ms is not None and len(first) == args.count else None,
