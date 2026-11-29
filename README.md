@@ -4,7 +4,7 @@ Run delayed and recurring SQS workloads on Linux using the AWS EventBridge Sched
 
 ## Start on one machine
 
-Build with stable Rust using `cargo build --release --locked`. The resulting executable is `target/release/weeny-scheduler`. Create an SQS queue, then copy [the sample config](packaging/config.example.json) to a private file and replace the sample secrets, queue ARN, and queue URL. The URL must be reachable by Scheduler.
+Build with stable Rust using `cargo build --release --locked`. The resulting executable is `target/release/weeny-scheduler`. The [Linux workflow](https://github.com/weeny-cloud/scheduler/actions/workflows/linux.yml) also packages AMD64 and ARM64 executables with checksums. Create an SQS queue, then copy [the sample config](packaging/config.example.json) to a private file and replace the sample secrets, queue ARN, and queue URL. The URL must be reachable by Scheduler.
 
 ```sh
 chmod 600 scheduler.json

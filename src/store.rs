@@ -793,3 +793,78 @@ pub fn encode<T: Serialize>(value: &T) -> Result<Vec<u8>> {
 pub fn decode<T: DeserializeOwned>(bytes: &[u8]) -> Result<T> {
     Ok(serde_json::from_slice(bytes)?)
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn late_occurrences_are_recorded_and_cannot_send_past_event_age() -> Result<()> {
+        let mut db = Connection::open_in_memory()?;
+        db.execute_batch(SCHEMA)?;
+        let tx = db.transaction()?;
+        let definition = serde_json::from_value(json!({
+            "ScheduleExpression": "rate(1 minute)",
+            "FlexibleTimeWindow": {"Mode":"OFF"},
+            "Target": {
+                "Arn":"arn:aws:sqs:us-east-1:000000000000:jobs",
+                "RoleArn":"arn:aws:iam::000000000000:role/test",
+                "RetryPolicy":{"MaximumEventAgeInSeconds":60,"MaximumRetryAttempts":5}
+            },
+        }))?;
+        let schedule = Schedule {
+            arn: "arn:aws:scheduler:us-east-1:000000000000:schedule/default/test".into(),
+            name: "test".into(),
+            definition,
+            revision: Uuid::new_v4(),
+            created: 10_000,
+            modified: 10_000,
+            anchor: 10_000,
+        };
+        tx.execute("INSERT INTO groups VALUES('default','default',0,'[]')", [])?;
+        let created = apply(
+            &tx,
+            Command::Manage {
+                mutation: Mutation::PutSchedule {
+                    schedule: Box::new(schedule),
+                    update: false,
+                },
+                token: None,
+                time: 10_000,
+            },
+        )?;
+        assert_eq!(created.status, 200);
+
+        let first = apply(
+            &tx,
+            Command::Claim {
+                time: 140_000,
+                limit: 16,
+            },
+        )?;
+        let second = apply(
+            &tx,
+            Command::Claim {
+                time: 140_000,
+                limit: 16,
+            },
+        )?;
+        let third = apply(
+            &tx,
+            Command::Claim {
+                time: 140_000,
+                limit: 16,
+            },
+        )?;
+        assert_eq!(first.body, json!([]));
+        assert_eq!(second.body, json!([]));
+        assert_eq!(third.body[0]["scheduled"], 130_000);
+        let history = history(&tx, 10, None)?;
+        assert_eq!(history["runs"][0]["attempt_count"], 1);
+        for row in &history["runs"].as_array().unwrap()[1..] {
+            assert_eq!(row["outcome"], "expired");
+            assert_eq!(row["attempt_count"], 0);
+        }
+        Ok(())
+    }
+}

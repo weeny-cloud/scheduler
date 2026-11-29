@@ -117,6 +117,7 @@ impl Cluster {
             election_timeout_max: 1300,
             install_snapshot_timeout: 15_000,
             max_payload_entries: 16,
+            replication_lag_threshold: 0,
             snapshot_max_chunk_size: 128 * 1024,
             snapshot_policy: openraft::SnapshotPolicy::LogsSinceLast(snapshot_interval),
             max_in_snapshot_log_to_keep: 0,
@@ -265,6 +266,12 @@ async fn replace(
     State(c): State<Cluster>,
     Json(input): Json<Replacement>,
 ) -> Response {
+    if !matches!(
+        tokio::time::timeout(Duration::from_secs(3), c.raft.ensure_linearizable()).await,
+        Ok(Ok(_))
+    ) {
+        return StatusCode::SERVICE_UNAVAILABLE.into_response();
+    }
     let current = c.raft.metrics().borrow().membership_config.clone();
     let mut voters: BTreeSet<u64> = current.voter_ids().collect();
     if !voters.contains(&input.failed)
@@ -300,7 +307,6 @@ async fn replace(
             .into_response();
     }
     let result = tokio::time::timeout(Duration::from_secs(20), async {
-        c.raft.ensure_linearizable().await?;
         // Once the learner catches up, OpenRaft commits a joint configuration and
         // then switches to the three replacement voters.
         c.raft.add_learner(input.new_id, node, true).await?;

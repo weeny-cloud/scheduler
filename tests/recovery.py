@@ -5,9 +5,11 @@ import concurrent.futures
 import contextlib
 from http.client import HTTPConnection
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+import ipaddress
 import json
 import os
 from pathlib import Path
+import shlex
 import signal
 import socket
 import subprocess
@@ -40,7 +42,7 @@ def free_port():
 
 
 def origin(port):
-    return f"http://127.0.0.1:{port}"
+    return port if isinstance(port, str) else f"http://127.0.0.1:{port}"
 
 
 def eventual(fn, timeout=45):
@@ -123,15 +125,79 @@ class Node:
             self.process.kill()
             self.process.wait(timeout=5)
 
+    def send_signal(self, sig):
+        self.process.send_signal(sig)
+
+    def backup(self, executable, output):
+        subprocess.run([executable, "backup", "--data-dir", str(self.directory), "--output", str(output)], check=True)
+
     def admin(self, endpoint, args=None):
         return http(f"{origin(self.internal)}/cluster/{endpoint}", args, TOKEN)
+
+
+class RemoteNode(Node):
+    def __init__(self, executable, directory, config, label, node_id, host, ip):
+        super().__init__(executable, directory, config, label, node_id)
+        self.ssh = ["ssh", "-o", "BatchMode=yes", "--", host]
+        self.scp = ["scp", "-q", "-o", "BatchMode=yes", "--"]
+        self.host = host
+        self.remote = self.remote_output(["mktemp", "-d", "/tmp/weeny-scheduler-proof.XXXXXXXX"]).strip()
+        if not self.remote.startswith("/tmp/weeny-scheduler-proof.") or not self.remote.rsplit(".", 1)[-1].isalnum():
+            raise RuntimeError("unexpected remote test directory")
+        try:
+            subprocess.run([*self.scp, executable, f"{host}:{self.remote}/scheduler"], check=True)
+            subprocess.run([*self.scp, str(config), f"{host}:{self.remote}/config.json"], check=True)
+            self.remote_output(["chmod", "700", f"{self.remote}/scheduler"])
+        except BaseException:
+            self.remove_files()
+            raise
+        self.public = f"http://{ip}:{self.public}"
+        self.internal = f"http://{ip}:{self.internal}"
+        self.client = client("scheduler", self.public)
+        self.remote_command = [
+            "env", f"WEENY_SCHEDULER_CLUSTER_TOKEN={TOKEN}", f"{self.remote}/scheduler",
+            "serve", "--listen", self.public.removeprefix("http://"),
+            "--cluster-listen", self.internal.removeprefix("http://"),
+            "--config", f"{self.remote}/config.json", "--data-dir", f"{self.remote}/data",
+            "--node-id", str(node_id), "--delivery-concurrency", "16", "--snapshot-interval", "12",
+        ]
+
+    def remote_output(self, command):
+        return subprocess.check_output([*self.ssh, shlex.join(command)], text=True, timeout=30)
+
+    def start(self):
+        pid = shlex.quote(f"{self.remote}/pid")
+        launch = f"umask 077; echo $$ > {pid}; exec {shlex.join(self.remote_command)}"
+        with self.log.open("ab") as log:
+            self.process = subprocess.Popen([*self.ssh, launch], stdout=log, stderr=subprocess.STDOUT)
+        eventual(lambda: http(f"{origin(self.public)}/healthz"), 20)
+
+    def send_signal(self, sig):
+        pid_path = shlex.quote(f"{self.remote}/pid")
+        binary = shlex.quote(f"{self.remote}/scheduler")
+        command = f'pid=$(cat {pid_path}) && [ "$(readlink /proc/$pid/exe)" = {binary} ] && kill -{signal.Signals(sig).name[3:]} "$pid"'
+        subprocess.run([*self.ssh, command], check=True, timeout=15, stdout=subprocess.DEVNULL)
+
+    def kill(self):
+        if self.process and self.process.poll() is None:
+            self.send_signal(signal.SIGKILL)
+            self.process.wait(timeout=15)
+
+    def remove_files(self):
+        self.remote_output(["rm", "-rf", "--", self.remote])
+
+    def backup(self, executable, output):
+        remote_backup = f"{self.remote}/backup.sqlite"
+        self.remote_output([f"{self.remote}/scheduler", "backup", "--data-dir",
+                            f"{self.remote}/data", "--output", remote_backup])
+        subprocess.run([*self.scp, f"{self.host}:{remote_backup}", str(output)], check=True)
 
 
 class SendBoundary(ThreadingHTTPServer):
     daemon_threads = True
 
-    def __init__(self, port, queue_port):
-        super().__init__(("127.0.0.1", port), ProxyRequest)
+    def __init__(self, port, queue_port, bind_host):
+        super().__init__((bind_host, port), ProxyRequest)
         self.queue_port = queue_port
         self.accepted = threading.Event()
         self.release = threading.Event()
@@ -180,8 +246,8 @@ class ProxyRequest(BaseHTTPRequestHandler):
             pass
 
 
-def target(name, proxy_port):
-    return (f"arn:aws:sqs:{REGION}:{ACCOUNT}:{name}", f"{origin(proxy_port)}/{ACCOUNT}/{name}")
+def target(name, proxy_origin):
+    return (f"arn:aws:sqs:{REGION}:{ACCOUNT}:{name}", f"{proxy_origin}/{ACCOUNT}/{name}")
 
 
 def launch_queue(executable, directory, port, journal):
@@ -240,16 +306,17 @@ def run(args, directory, stack):
     sqs = client("sqs", queue_port)
     jobs_url = eventual(lambda: sqs.create_queue(QueueName="jobs")["QueueUrl"])
     dlq_url = sqs.create_queue(QueueName="dead-letter")["QueueUrl"]
-    arn, fake_url = target("jobs", proxy_port)
-    dlq_arn, dlq_proxy_url = target("dead-letter", proxy_port)
-    absent_arn, absent_url = target("no-such-queue", proxy_port)
+    proxy_origin = f"http://{args.fixture_host}:{proxy_port}"
+    arn, fake_url = target("jobs", proxy_origin)
+    dlq_arn, dlq_proxy_url = target("dead-letter", proxy_origin)
+    absent_arn, absent_url = target("no-such-queue", proxy_origin)
 
     fifo_arn, fifo_url = None, None
     if args.fifo:
-        fifo_arn, fifo_proxy_url = target("jobs.fifo", proxy_port)
+        fifo_arn, fifo_proxy_url = target("jobs.fifo", proxy_origin)
         fifo_url = sqs.create_queue(QueueName="jobs.fifo",
                                     Attributes={"FifoQueue": "true", "ContentBasedDeduplication": "true"})["QueueUrl"]
-    server = SendBoundary(proxy_port, queue_port)
+    server = SendBoundary(proxy_port, queue_port, args.fixture_host)
     stack.callback(server.server_close)
     listener = threading.Thread(target=server.serve_forever, daemon=True)
     listener.start()
@@ -263,10 +330,17 @@ def run(args, directory, stack):
         "roles": {ROLE: {"credentials": {"access_key": QUEUE_ACCESS, "secret_key": QUEUE_SECRET},
                          "queues": queues}},
     }))
-    nodes = [Node(args.binary, directory, config, f"node-{i}", i) for i in (1, 2, 3)]
-    for node in nodes:
+    def start_node(label, node_id, host_index):
+        if args.remote_node:
+            node = RemoteNode(args.binary, directory, config, label, node_id, *args.remote_node[host_index])
+            stack.callback(node.remove_files)
+        else:
+            node = Node(args.binary, directory, config, label, node_id)
         stack.callback(node.kill)
         node.start()
+        return node
+
+    nodes = [start_node(f"node-{i}", i, i-1) for i in (1, 2, 3)]
     nodes[0].admin("initialize", {node.node_id: origin(node.internal) for node in nodes})
     current = leader(nodes)
     assert status_code(client("scheduler", current.public, "bad-key").list_schedules) == 403
@@ -341,7 +415,7 @@ def run(args, directory, stack):
     create(active, "quorum-loss", 4, destination=arn)
     try:
         for node in isolated:
-            node.process.send_signal(signal.SIGSTOP)
+            node.send_signal(signal.SIGSTOP)
         assert status_code(lambda: active.client.create_schedule(
             Name="quorum-write", Target={"Arn": arn, "RoleArn": ROLE, "Input": "quorum-write"},
             ScheduleExpression=one_time(300), ClientToken="quorum-write",
@@ -350,7 +424,7 @@ def run(args, directory, stack):
         assert not any(case == "quorum-loss" for case, _, _ in server.seen)
     finally:
         for node in isolated:
-            node.process.send_signal(signal.SIGCONT)
+            node.send_signal(signal.SIGCONT)
     active = leader(nodes)
     quorum_jobs = collect_queue(sqs, jobs_url, 1)
     assert [case for case, _ in quorum_jobs] == ["quorum-loss"], quorum_jobs
@@ -360,9 +434,7 @@ def run(args, directory, stack):
     two = next(node for node in nodes if node is not active)
     two.kill()
     survivor = active
-    replacement = Node(args.binary, directory, config, "replacement", 4)
-    stack.callback(replacement.kill)
-    replacement.start()
+    replacement = start_node("replacement", 4, args.remote_node and two.node_id - 1)
     survivor.admin("replace", {"failed": two.node_id, "new_id": 4, "address": origin(replacement.internal)})
     other = next(node for node in nodes if node is not survivor and node is not two)
     other.kill()
@@ -372,7 +444,7 @@ def run(args, directory, stack):
 
     history_rows = history(ready.public)
     backup = directory / "backup.sqlite"
-    subprocess.run([args.binary,"backup","--data-dir",str(ready.directory),"--output",str(backup)], check=True)
+    ready.backup(args.binary, backup)
     survivor.kill()
     replacement.kill()
     restored = Node(args.binary, directory, config, "restored")
@@ -392,7 +464,19 @@ def main():
     parser.add_argument("--queue-binary", required=True)
     parser.add_argument("--aws-cli")
     parser.add_argument("--fifo", action="store_true")
+    parser.add_argument("--fixture-host", default="127.0.0.1", help="local IPv4 address bound for the test Queue proxy")
+    parser.add_argument("--remote-node", action="append", metavar="USER@HOST,IPV4",
+                        help="SSH destination and private listen address; specify three times")
     args = parser.parse_args()
+    if args.remote_node:
+        try:
+            args.remote_node = [tuple(value.split(",", 1)) for value in args.remote_node]
+            addresses = {str(ipaddress.IPv4Address(ip)) for _, ip in args.remote_node}
+            if len(args.remote_node) != 3 or len(addresses) != 3 or ipaddress.IPv4Address(args.fixture_host).is_loopback:
+                raise ValueError
+        except ValueError:
+            parser.error("provide three distinct USER@HOST,IPV4 nodes and a reachable IPv4 --fixture-host")
+
     with tempfile.TemporaryDirectory(prefix="scheduler-proof-") as location:
         directory = Path(location)
         try:

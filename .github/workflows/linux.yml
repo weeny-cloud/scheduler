@@ -14,8 +14,10 @@ jobs:
         include:
           - runner: ubuntu-24.04
             arch: amd64
+            target: x86_64-unknown-linux-gnu
           - runner: ubuntu-24.04-arm
             arch: arm64
+            target: aarch64-unknown-linux-gnu
     runs-on: ${{ matrix.runner }}
     steps:
       - uses: actions/checkout@v4
@@ -46,10 +48,8 @@ jobs:
             --queue-binary "$RUNNER_TEMP/queue/target/release/weeny-queue" "${cli_args[@]}"
       - name: Package Linux binary
         run: |
-          mkdir -p dist
-          archive="weeny-scheduler-linux-${{ matrix.arch }}.tar.gz"
-          tar -czf "dist/$archive" -C target/release weeny-scheduler -C ../.. LICENSE README.md packaging docs
-          (cd dist && sha256sum "$archive" > "$archive.sha256")
+          python3 packaging/archive.py --binary target/release/weeny-scheduler \
+            --target "${{ matrix.target }}" --output "dist/weeny-scheduler-linux-${{ matrix.arch }}.tar.gz"
       - uses: actions/upload-artifact@v4
         with:
           name: weeny-scheduler-linux-${{ matrix.arch }}

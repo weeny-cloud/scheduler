@@ -24,7 +24,17 @@ python3 tests/recovery.py --fifo \
 
 The suite uses real Queue storage. It schedules an outage cohort, kills Queue, records the occurrence IDs committed before dispatch, kills the Scheduler leader, restores Queue, and matches message IDs and bodies to terminal run history. A separate test waits for Queue's committed send response, holds it at a proxy, kills the Scheduler leader, then verifies the two physical messages share one occurrence ID. It also exercises minority refusal, DLQ routing, learner replacement after snapshot compaction, and backup/restore.
 
-To qualify three independent hosts, place each voter on a fresh Linux server with an independent disk and the shared Queue on a separate fault domain. Synchronize clocks and confirm the client endpoint follows the ready leader. Repeat the outage cohort and post-acceptance fault steps with the proxy in the Queue network path. Introduce a leader partition at the private network layer while keeping its Queue route up. Collect the three machine identities, versions, per-operation timestamps, network fault timings, Queue messages, and run history. Restore the link and verify all members converge. Keep service metrics and the reconciliation report with the exact binary digest. Local processes exercise election and durable replay, but do not measure cross-host behavior.
+To qualify three independent hosts, place each voter on a fresh Linux server with an independent disk and run the driver on a separate machine with Queue. Prepare passwordless SSH and reachability between the specified private IPs. Each target gets a disposable directory and the exact candidate binary. The remote runner repeats the workflow with SIGKILL and a process-isolation test.
+
+```sh
+python3 tests/recovery.py --fifo --binary ./weeny-scheduler --queue-binary ./weeny-queue \
+  --fixture-host 10.10.0.20 \
+  --remote-node test@scheduler1,10.10.0.21 \
+  --remote-node test@scheduler2,10.10.0.22 \
+  --remote-node test@scheduler3,10.10.0.23
+```
+
+For network partition qualification, synchronize clocks and confirm the client endpoint follows the ready leader. Repeat the outage cohort and post-acceptance fault steps with the proxy in the Queue network path. Introduce a leader partition at the private network layer while keeping its Queue route up. Collect the three machine identities, versions, per-operation timestamps, network fault timings, Queue messages, and run history. Restore the link and verify all members converge. Keep service metrics and the reconciliation report with the exact binary digest. Local processes exercise election and durable replay, but do not measure cross-host behavior.
 
 ## Matched runs
 
@@ -34,7 +44,7 @@ The acceptance timestamp is the SQS message's `SentTimestamp` and the start is t
 
 Compare standalone Weeny Scheduler with [Floci](https://floci.io/floci/services/scheduler/) and [Overcast](https://github.com/overcast-sh/overcast) via their Scheduler and SQS endpoints. Pin Docker images. Enable disk-backed persistence where offered and capture dispatch tick configuration. Record whether the emulator supports an independently restartable Queue or leader failover before attributing a recovery result. For a single-process recovery comparison, supply `--fault-script` to stop the scheduler before schedules are due and restart it 10 seconds after they are due. A clean restart is a different workload from killing or partitioning a voter.
 
-Compare three-voter Weeny with a three-server [Dkron](https://dkron.io/docs/architecture/) cluster. Register the same times as Dkron `@at` jobs. The shell executor sends the same body to the same Weeny Queue using `wget` and an ephemeral SigV4 signature from disposable Queue benchmark credentials. The signature is valid within the Queue clock skew window, so keep these fault runs under five minutes. For leader failover, kill exactly the active leader before the cohort is due and report time to the first ready leader and to the last acceptance. Run the Queue-outage fault separately and report all absent or duplicate jobs. If a comparator does not resume a missed one-shot timer, record that outcome.
+Compare three-voter Weeny with a three-server [Dkron](https://dkron.io/docs/architecture/) cluster. Register the same times as Dkron `@at` jobs and select exactly one tagged server per execution. The shell executor sends the same body to the same Weeny Queue using `wget` and an ephemeral SigV4 signature from disposable Queue benchmark credentials. The signature is valid within the Queue clock skew window, so keep these fault runs under five minutes. For leader failover, kill exactly the active leader before the cohort is due and report time to the first ready leader and to the last acceptance. Run the Queue-outage fault separately and report all absent or duplicate jobs. If a comparator does not resume a missed one-shot timer, record that outcome.
 
 Example for configured endpoints and a dedicated disposable queue
 
@@ -44,4 +54,4 @@ python3 bench/run.py --backend weeny --scheduler-endpoint "$SCHEDULER" \
   --role "$ROLE_ARN" --container scheduler --output run.json
 ```
 
-[Dkron](https://github.com/distribworks/dkron) offers clustered cron and multiple executors. [Temporal](https://docs.temporal.io/schedule) is another option for workflow scheduling and durable workflow execution. [Nomad periodic jobs](https://developer.hashicorp.com/nomad/docs/job-specification/periodic) suit teams already running Nomad. The two AWS emulators provide broader AWS-shaped development environments.
+[Dkron](https://github.com/dkron-io/dkron) offers clustered cron and multiple executors. [Temporal](https://docs.temporal.io/schedule) is another option for workflow scheduling and durable workflow execution. [Kubernetes CronJobs](https://kubernetes.io/docs/concepts/workloads/controllers/cron-jobs/) suit teams that already operate a Kubernetes cluster. The two AWS emulators provide broader AWS-shaped development environments.

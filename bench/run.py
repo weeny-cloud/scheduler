@@ -61,7 +61,8 @@ def register_dkron(args, name, when, body):
     command = f"wget -q -O - {headers} --post-data={shlex.quote(wire)} {shlex.quote(sink)}"
     api(f"{args.scheduler_endpoint}/v1/jobs", {
         "name": name, "schedule": when.strftime("@at %Y-%m-%dT%H:%M:%SZ"), "executor": "shell",
-        "executor_config": {"command": command}, "concurrency": "allow", "retries": 30,
+        "executor_config": {"command": command}, "tags": {"server": "true:1"},
+        "concurrency": "allow", "retries": 30,
     })
 
 
@@ -97,6 +98,7 @@ def benchmark(args):
     rows, samples, errors = [], [], []
     stop = threading.Event()
     sampler = threading.Thread(target=stats, args=(args.container, stop, samples), daemon=True)
+    fault_start_ms = None
     restore_ms = None
     created = []
 
@@ -116,6 +118,7 @@ def benchmark(args):
             raise RuntimeError("registration finished too close to dispatch, increase --lead")
         time.sleep(max(0, (due_ms - 2000 - unix_ms()) / 1000))
         if args.fault_script:
+            fault_start_ms = unix_ms()
             subprocess.run([args.fault_script, "stop"], check=True)
             try:
                 time.sleep(max(0, (due_ms + args.outage * 1000 - unix_ms()) / 1000))
@@ -165,7 +168,9 @@ def benchmark(args):
         "backend": args.backend, "offered": args.count, "payload_bytes": args.bytes,
         "accepted_unique": len(first), "physical_messages_observed": len(rows),
         "p99_scheduled_to_accepted_ms": percentile([r["latency_ms"] for r in adjusted], .99),
+        "fault_started_ms": fault_start_ms,
         "fault_restore_requested_ms": restore_ms,
+        "fault_to_last_accept_ms": recovery - fault_start_ms if fault_start_ms is not None and len(first) == args.count else None,
         "recovery_to_last_accept_ms": max(0, recovery - restore_ms) if restore_ms is not None and len(first) == args.count else None,
         "queue_poll_errors": errors, "messages": rows, "docker_stats": samples,
     }
