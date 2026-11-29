@@ -1,8 +1,9 @@
 use crate::{
     auth,
     cluster::Engine,
-    model::{self, Config},
+    model::{self, Config, TargetKind},
     store::{self, Command, CompletionReport, DeliveryResult, Work},
+    worker,
 };
 use chrono::{DateTime, SecondsFormat, Utc};
 use serde_json::{Value, json};
@@ -65,6 +66,108 @@ pub async fn run(engine: Engine, config: Arc<Config>, client: reqwest::Client, c
 }
 
 async fn send(client: &reqwest::Client, config: &Config, job: &Work) -> DeliveryResult {
+    if job.dead_letter {
+        return send_sqs(client, config, job).await;
+    }
+    match model::target_kind(&job.target.arn) {
+        Ok(TargetKind::Queue) => send_sqs(client, config, job).await,
+        Ok(kind) => send_native(client, config, job, kind).await,
+        Err(_) => rejected("Invalid saved target ARN"),
+    }
+}
+
+async fn send_native(
+    client: &reqwest::Client,
+    config: &Config,
+    job: &Work,
+    kind: TargetKind,
+) -> DeliveryResult {
+    let Some(role) = config.roles.get(&job.target.role_arn) else {
+        return rejected("Execution role is no longer configured");
+    };
+    let input = render_input(job, config, &scheduled_time(job));
+    let (request, label) = match kind {
+        TargetKind::Https => {
+            let Some(target) = role.https_targets.get(&job.target.arn) else {
+                return rejected("HTTPS target is no longer granted to the execution role");
+            };
+            let request = client
+                .post(target.url.clone())
+                .header("content-type", &target.content_type)
+                .header("x-weeny-occurrence-id", &job.id)
+                .body(input);
+            let request = if let Some(token) = &target.bearer_token {
+                request.bearer_auth(token)
+            } else {
+                request
+            };
+            (request, "HTTPS target")
+        }
+        TargetKind::Process => {
+            let Some(target) = role.process_targets.get(&job.target.arn) else {
+                return rejected("Process target is no longer granted to the execution role");
+            };
+            if input.len() > worker::MAX_INPUT {
+                return rejected("Rendered worker input exceeds the delivery limit");
+            }
+            let mut url = target.worker_url.clone();
+            url.set_path(&format!("/v1/runs/{}", job.id));
+            (
+                client
+                    .post(url)
+                    .bearer_auth(&target.token)
+                    .json(&worker::Submission {
+                        job: target.job.clone(),
+                        input,
+                    }),
+                "Worker",
+            )
+        }
+        TargetKind::Queue => unreachable!("SQS is dispatched separately"),
+    };
+    let Some(timeout) = request_timeout(job) else {
+        return DeliveryResult::Expired;
+    };
+    let response = match request.timeout(timeout).send().await {
+        Ok(response) => response,
+        Err(error) => return transport_error(label, error),
+    };
+    let status = response.status();
+    if (kind == TargetKind::Https && status.is_success())
+        || (kind == TargetKind::Process && status == reqwest::StatusCode::ACCEPTED)
+    {
+        return DeliveryResult::Accepted {
+            message_id: job.id.clone(),
+        };
+    }
+    let reason = format!("{label} returned HTTP {}", status.as_u16());
+    if transient_http(status) {
+        retry(&reason, status.is_server_error() || status.as_u16() == 408)
+    } else {
+        rejected(&reason)
+    }
+}
+
+fn request_timeout(job: &Work) -> Option<Duration> {
+    let remaining = job.deadline - model::now();
+    (remaining > 0).then(|| Duration::from_millis((remaining as u64).min(5000)))
+}
+
+fn transport_error(label: &str, err: reqwest::Error) -> DeliveryResult {
+    if err.is_connect() {
+        return retry(&format!("Could not connect to {label}"), false);
+    }
+    if err.is_timeout() {
+        return retry(&format!("{label} request timed out"), true);
+    }
+    retry(&format!("{label} HTTP transport failed"), true)
+}
+
+fn transient_http(status: reqwest::StatusCode) -> bool {
+    status.is_server_error() || matches!(status.as_u16(), 408 | 429)
+}
+
+async fn send_sqs(client: &reqwest::Client, config: &Config, job: &Work) -> DeliveryResult {
     let arn = if job.dead_letter {
         &job.target
             .dead_letter_config
@@ -95,16 +198,16 @@ async fn send(client: &reqwest::Client, config: &Config, job: &Work) -> Delivery
         Ok(body) => body,
         Err(_) => return rejected("Invalid message"),
     };
-    let headers = match auth::sign_queue(&endpoint, &role.credentials, region, "SendMessage", &body)
-    {
+    let Some(credentials) = &role.credentials else {
+        return rejected("Missing outgoing SQS credentials");
+    };
+    let headers = match auth::sign_queue(&endpoint, credentials, region, "SendMessage", &body) {
         Ok(headers) => headers,
         Err(_) => return rejected("Invalid outgoing SQS credentials"),
     };
-    let remaining = job.deadline - model::now();
-    if remaining <= 0 {
+    let Some(timeout) = request_timeout(job) else {
         return DeliveryResult::Expired;
-    }
-    let timeout = Duration::from_millis((remaining as u64).min(5000));
+    };
     let response = match client
         .post(endpoint)
         .headers(headers)
@@ -114,9 +217,7 @@ async fn send(client: &reqwest::Client, config: &Config, job: &Work) -> Delivery
         .await
     {
         Ok(response) => response,
-        Err(err) if err.is_connect() => return retry("Could not connect to SQS", false),
-        Err(err) if err.is_timeout() => return retry("SQS request timed out", true),
-        Err(_) => return retry("SQS HTTP transport failed", true),
+        Err(err) => return transport_error("SQS", err),
     };
     let status = response.status();
     let code_header = response
@@ -160,8 +261,7 @@ async fn send(client: &reqwest::Client, config: &Config, job: &Work) -> Delivery
     } else {
         format!("SQS returned HTTP {} ({code})", status.as_u16())
     };
-    if status.is_server_error()
-        || matches!(status.as_u16(), 408 | 429)
+    if transient_http(status)
         || matches!(
             code,
             "RequestThrottled" | "ThrottlingException" | "KmsThrottled" | "RequestTimeout"
@@ -189,8 +289,8 @@ fn string_attribute(value: &str) -> Value {
     json!({"DataType":"String","StringValue":value})
 }
 
-fn message(job: &Work, queue_url: &str, config: &Config) -> Value {
-    let scheduled = DateTime::<Utc>::from_timestamp_millis(job.scheduled)
+fn scheduled_time(job: &Work) -> String {
+    DateTime::<Utc>::from_timestamp_millis(job.scheduled)
         .expect("validated scheduled time")
         .to_rfc3339_opts(
             if job.scheduled % 1000 == 0 {
@@ -199,17 +299,25 @@ fn message(job: &Work, queue_url: &str, config: &Config) -> Value {
                 SecondsFormat::Millis
             },
             true,
-        );
-    let body = match &job.target.input {
+        )
+}
+
+fn render_input(job: &Work, config: &Config, scheduled: &str) -> String {
+    match &job.target.input {
         Some(text) => text.replace("<aws.scheduler.schedule-arn>",&job.arn)
-            .replace("<aws.scheduler.scheduled-time>",&scheduled)
+            .replace("<aws.scheduler.scheduled-time>",scheduled)
             .replace("<aws.scheduler.execution-id>",&job.id)
             .replace("<aws.scheduler.attempt-number>",&job.phase_attempt.to_string()),
         None => json!({
             "version":"0","id":job.id,"detail-type":"Scheduled Event","source":"aws.scheduler",
             "account":config.account_id,"time":scheduled,"region":config.region,"resources":[job.arn],"detail":"{}",
         }).to_string(),
-    };
+    }
+}
+
+fn message(job: &Work, queue_url: &str, config: &Config) -> Value {
+    let scheduled = scheduled_time(job);
+    let body = render_input(job, config, &scheduled);
     let mut wire = json!({"QueueUrl":queue_url,"MessageBody":body,"MessageAttributes":{
         "WeenyOccurrenceId":string_attribute(&job.id),
     }});
@@ -224,7 +332,12 @@ fn message(job: &Work, queue_url: &str, config: &Config) -> Value {
             .get(&job.target.role_arn)
             .and_then(|role| role.queues.get(&job.target.arn))
             .map_or(job.target.arn.as_str(), |queue| queue.url.as_str());
-        let mut request = json!({"QueueUrl":source_url,"MessageBody":body});
+        let is_queue = matches!(model::target_kind(&job.target.arn), Ok(TargetKind::Queue));
+        let mut request = if is_queue {
+            json!({"QueueUrl":source_url,"MessageBody":body})
+        } else {
+            json!({"TargetArn":job.target.arn,"MessageBody":body})
+        };
         if let Some(group) = group {
             request["MessageGroupId"] = json!(group);
         }
@@ -246,7 +359,11 @@ fn message(job: &Work, queue_url: &str, config: &Config) -> Value {
             .and_then(|(_, code)| code.strip_suffix(')'))
             .unwrap_or("AWS.Scheduler.InternalServerError");
         attrs["SCHEDULE_ARN"] = string_attribute(&job.arn);
-        attrs["TARGET_ARN"] = string_attribute("arn:aws:scheduler:::aws-sdk:sqs:sendMessage");
+        attrs["TARGET_ARN"] = string_attribute(if is_queue {
+            "arn:aws:scheduler:::aws-sdk:sqs:sendMessage"
+        } else {
+            &job.target.arn
+        });
         attrs["ERROR_CODE"] = string_attribute(code);
         attrs["ERROR_MESSAGE"] = string_attribute(error);
         attrs["EXECUTION_ID"] = string_attribute(&job.id);

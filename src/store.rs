@@ -50,9 +50,13 @@ const APP_TABLES: &[&str] = &["groups", "schedules", "runs", "attempts", "tokens
 
 impl Database {
     pub fn open(path: &Path) -> Result<Self> {
+        Self::open_with_schema(path, SCHEMA)
+    }
+
+    pub fn open_with_schema(path: &Path, schema: &str) -> Result<Self> {
         let conn = Connection::open(path)?;
         conn.execute_batch("PRAGMA journal_mode=WAL; PRAGMA synchronous=FULL; PRAGMA fullfsync=ON; PRAGMA busy_timeout=5000;")?;
-        conn.execute_batch(SCHEMA)?;
+        conn.execute_batch(schema)?;
         Ok(Self(Arc::new(Mutex::new(conn))))
     }
 
@@ -552,7 +556,7 @@ fn claim(tx: &Transaction<'_>, time: i64, limit: usize) -> Result<Vec<Work>> {
     let mut work = Vec::new();
     for mut run in candidates {
         if run.lease {
-            let reason = "Previous attempt lost its lease; queue acceptance is unknown";
+            let reason = "Previous attempt lost its lease; destination acceptance is unknown";
             tx.execute("UPDATE attempts SET finished=?1,outcome='unknown',error=?2 WHERE id=?3 AND number=?4",
                 params![time,reason,run.id,run.attempts])?;
             run.error = Some(reason.into());

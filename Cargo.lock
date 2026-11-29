@@ -1955,6 +1955,7 @@ dependencies = [
  "idna",
  "percent-encoding",
  "serde",
+ "serde_derive",
 ]
 
 [[package]]
@@ -2137,6 +2138,7 @@ dependencies = [
  "fs2",
  "hex",
  "hmac",
+ "libc",
  "openraft",
  "percent-encoding",
  "reqwest",

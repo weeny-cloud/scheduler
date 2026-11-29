@@ -6,6 +6,7 @@ mod expression;
 mod model;
 mod raft_storage;
 mod store;
+mod worker;
 
 use anyhow::{Context, Result, ensure};
 use clap::{Parser, Subcommand};
@@ -50,6 +51,19 @@ enum Action {
         cluster_token: Option<String>,
         #[arg(long, default_value_t = 20_000, value_parser = clap::value_parser!(u64).range(1..))]
         snapshot_interval: u64,
+    },
+    /// Run named Linux commands for accepted occurrences.
+    Worker {
+        #[arg(long, default_value = "127.0.0.1:8602")]
+        listen: SocketAddr,
+        #[arg(long)]
+        data_dir: PathBuf,
+        #[arg(long)]
+        config: PathBuf,
+        #[arg(long, env = "WEENY_SCHEDULER_WORKER_TOKEN", hide_env_values = true)]
+        token: String,
+        #[arg(long, default_value_t = 4, value_parser = clap::value_parser!(u16).range(1..=64))]
+        concurrency: u16,
     },
     Backup {
         #[arg(long)]
@@ -137,11 +151,20 @@ async fn main() -> Result<()> {
                 db,
                 cluster: cluster.clone(),
             };
-            let client = reqwest::Client::builder()
+            let mut client = reqwest::Client::builder()
                 .redirect(reqwest::redirect::Policy::none())
                 .no_proxy()
-                .connect_timeout(std::time::Duration::from_secs(2))
-                .build()?;
+                .connect_timeout(std::time::Duration::from_secs(2));
+            if let Some(path) = &config.outbound_ca_file {
+                let roots = reqwest::Certificate::from_pem_bundle(
+                    &fs::read(path).context("could not read outbound CA file")?,
+                )?;
+                ensure!(!roots.is_empty(), "outbound CA file has no certificates");
+                for root in roots {
+                    client = client.add_root_certificate(root);
+                }
+            }
+            let client = client.build()?;
             tokio::spawn(delivery::run(
                 engine.clone(),
                 config.clone(),
@@ -156,6 +179,23 @@ async fn main() -> Result<()> {
             } else {
                 public.await?;
             }
+        }
+        Action::Worker {
+            listen,
+            data_dir,
+            config,
+            token,
+            concurrency,
+        } => {
+            let config =
+                serde_json::from_slice(&fs::read(config)?).context("invalid worker config")?;
+            let _lock = lock(&data_dir)?;
+            let listener = tokio::net::TcpListener::bind(listen).await?;
+            let worker =
+                worker::Worker::open(&data_dir.join("worker.sqlite"), config, token).await?;
+            let server =
+                axum::serve(listener, worker.clone().router()).with_graceful_shutdown(shutdown());
+            tokio::select! { result = server => result?, result = worker.run(concurrency.into()) => result? }
         }
         Action::Backup { data_dir, output } => {
             let path = data_dir.join(DB_FILE);

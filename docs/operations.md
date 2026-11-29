@@ -19,6 +19,8 @@ Place Queue on the same machine for the single-machine recipe, or configure its 
 
 Every configured access key authenticates requests to the whole local Scheduler account. Its configured role list controls what it can create or change targets to. A role maps to exact queue ARNs and separate outbound SQS credentials. Grant those credentials only `sqs:SendMessage` to the listed target and DLQ. A static outbound AWS session token is optional and requires operator rotation before expiry. Store the config file separately from backups. When rotating bindings or credentials in a cluster, keep configuration consistent on all voters.
 
+[Configure HTTPS calls or deploy a process worker](native-targets.md). The Weeny recipe runs both apps on one server.
+
 ## Three hosts
 
 Use three independently managed Linux hosts, each with its own persistent disk. Keep clocks synchronized with NTP and use a stable private name for each host. Run identical service binaries and queue mappings. Use the sample unit plus an `ExecStart` override containing the appropriate `--node-id` and `--cluster-listen <private-ip>:8601` on each host. A separate private API address for the client load balancer can be configured with `--listen`. Keep election and replication traffic on a trusted WireGuard or private network. For transport encryption between endpoints, advertise HTTPS origins terminated by a trusted reverse proxy.

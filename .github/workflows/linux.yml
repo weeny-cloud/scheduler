@@ -37,10 +37,11 @@ jobs:
           git -C "$RUNNER_TEMP/queue" fetch --depth=1 https://github.com/weeny-cloud/queue.git "$QUEUE_REVISION"
           git -C "$RUNNER_TEMP/queue" checkout --detach FETCH_HEAD
           cargo build --release --locked --manifest-path "$RUNNER_TEMP/queue/Cargo.toml"
-      - name: AWS SDK and crash recovery
+      - name: AWS SDK, native targets, and crash recovery
         run: |
           python3 -m venv "$RUNNER_TEMP/scheduler-venv"
           "$RUNNER_TEMP/scheduler-venv/bin/pip" install 'boto3==1.40.72'
+          "$RUNNER_TEMP/scheduler-venv/bin/python" tests/native_targets.py --cluster --binary target/release/weeny-scheduler
           cli_args=()
           if command -v aws; then cli_args=(--aws-cli "$(command -v aws)"); fi
           "$RUNNER_TEMP/scheduler-venv/bin/python" tests/recovery.py --fifo \

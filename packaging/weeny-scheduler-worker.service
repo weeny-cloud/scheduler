@@ -1,0 +1,22 @@
+[Unit]
+Description=Weeny Scheduler process worker
+After=network-online.target
+
+[Service]
+Type=simple
+User=weeny-scheduler-worker
+Group=weeny-scheduler-worker
+StateDirectory=weeny-scheduler-worker
+StateDirectoryMode=0700
+EnvironmentFile=/etc/weeny-scheduler/worker.env
+ExecStart=/usr/local/bin/weeny-scheduler worker --config /etc/weeny-scheduler/worker.json --data-dir /var/lib/weeny-scheduler-worker
+Restart=on-failure
+RestartSec=2
+KillMode=control-group
+UMask=0077
+NoNewPrivileges=yes
+PrivateTmp=yes
+ProtectSystem=strict
+
+[Install]
+WantedBy=multi-user.target

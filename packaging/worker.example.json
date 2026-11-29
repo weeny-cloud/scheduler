@@ -1,0 +1,10 @@
+{
+  "jobs": {
+    "daily-report": {
+      "argv": ["/usr/bin/python3", "/opt/reports/daily-report.py"],
+      "cwd": "/opt/reports",
+      "env": {"REPORT_OUTPUT": "/var/lib/weeny-scheduler-worker/reports"},
+      "timeout_seconds": 900
+    }
+  }
+}

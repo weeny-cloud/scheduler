@@ -1,6 +1,8 @@
 # Weeny Scheduler
 
-Run delayed and recurring SQS workloads on Linux using the AWS EventBridge Scheduler API. AWS CLI and SDK clients keep their Scheduler calls and use your endpoint, region, and credentials. The MIT-licensed Rust service runs as a single process or as three voting members.
+Run delayed and recurring workloads on Linux using the AWS EventBridge Scheduler API. Send to SQS, call an HTTPS endpoint, or run a named Linux job on a worker. AWS CLI and SDK clients keep their Scheduler calls and use your endpoint, region, and credentials. The MIT-licensed Rust service runs as a single process or as three voting members.
+
+In the [matched Linux benchmark](bench/results/README.md), the three-voter Scheduler delivered a 1,000-job burst at **1.11 s p99** and **36 MiB** peak memory including Queue. A separate leader-kill trial delivered all 100 jobs in **2.37 s**. Those trials used one ARM64 Linux VM.
 
 ## Start on one machine
 
@@ -24,11 +26,11 @@ aws scheduler create-schedule \
   --target '{"Arn":"arn:aws:sqs:us-east-1:000000000000:jobs","RoleArn":"arn:aws:iam::000000000000:role/scheduler","Input":"heartbeat <aws.scheduler.scheduled-time>"}'
 ```
 
-[Deploy on Weeny or run three voters](docs/operations.md) · [AWS compatibility](docs/compatibility.md) · [Fault tests and benchmark method](docs/benchmarks.md)
+[HTTPS and Linux process targets](docs/native-targets.md) · [Deploy on Weeny or run three voters](docs/operations.md) · [AWS compatibility](docs/compatibility.md) · [Fault tests and benchmark method](docs/benchmarks.md)
 
 ## Delivery guarantees
 
-The service commits each occurrence and its current attempt before calling SQS. In a cluster, the commit requires two durable voter logs. The leader persists retry decisions and outcomes through the same Raft state machine. With one voter down, two remaining voters can elect a leader and resume work.
+The service commits each occurrence and its current attempt before calling the destination. In a cluster, the commit requires two durable voter logs. The leader persists retry decisions and outcomes through the same Raft state machine. With one voter down, two remaining voters can elect a leader and resume work.
 
 SQS and Scheduler commit independently. If SQS accepts a message before Scheduler records it, the next leader may send it again. Read the `WeenyOccurrenceId` SQS message attribute and use it as the idempotency key for consumer side effects. `GET /runs` returns the ID, nominal scheduled time, each attempt, and final outcome.
 

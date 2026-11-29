@@ -9,6 +9,7 @@ use uuid::Uuid;
 pub struct Config {
     pub region: String,
     pub account_id: String,
+    pub outbound_ca_file: Option<std::path::PathBuf>,
     pub principals: BTreeMap<String, Principal>,
     pub roles: BTreeMap<String, Role>,
 }
@@ -23,8 +24,13 @@ pub struct Principal {
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Role {
-    pub credentials: QueueCredentials,
+    pub credentials: Option<QueueCredentials>,
+    #[serde(default)]
     pub queues: BTreeMap<String, Queue>,
+    #[serde(default)]
+    pub https_targets: BTreeMap<String, HttpsTarget>,
+    #[serde(default)]
+    pub process_targets: BTreeMap<String, ProcessTarget>,
 }
 
 #[derive(Deserialize)]
@@ -43,16 +49,83 @@ pub struct Queue {
     pub content_based_deduplication: bool,
 }
 
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct HttpsTarget {
+    pub url: reqwest::Url,
+    pub bearer_token: Option<String>,
+    #[serde(default = "json_content_type")]
+    pub content_type: String,
+}
+
+fn json_content_type() -> String {
+    "application/json".into()
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ProcessTarget {
+    pub worker_url: reqwest::Url,
+    pub job: String,
+    pub token: String,
+}
+
+#[derive(PartialEq, Eq)]
+pub enum TargetKind {
+    Queue,
+    Https,
+    Process,
+}
+
+pub fn target_kind(arn: &str) -> Result<TargetKind> {
+    if let Some(rest) = arn.strip_prefix("arn:weeny:scheduler:") {
+        let (region, account, resource) =
+            split_target_arn(rest).ok_or_else(|| anyhow::anyhow!("invalid Weeny target ARN"))?;
+        ensure!(
+            valid_region(region) && is_account(account),
+            "invalid Weeny target ARN"
+        );
+        let (kind, name) = resource
+            .split_once('/')
+            .ok_or_else(|| anyhow::anyhow!("invalid Weeny target resource"))?;
+        ensure!(valid_name(name), "invalid Weeny target name");
+        return match kind {
+            "https" => Ok(TargetKind::Https),
+            "process" => Ok(TargetKind::Process),
+            _ => anyhow::bail!("unknown Weeny target type"),
+        };
+    }
+    queue_arn(arn)?;
+    Ok(TargetKind::Queue)
+}
+
+fn split_target_arn(arn: &str) -> Option<(&str, &str, &str)> {
+    let (region, rest) = arn.split_once(':')?;
+    let (account, resource) = rest.split_once(':')?;
+    Some((region, account, resource))
+}
+
+fn valid_region(region: &str) -> bool {
+    !region.is_empty()
+        && region
+            .bytes()
+            .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-')
+}
+
+fn valid_url(url: &reqwest::Url) -> bool {
+    url.host().is_some()
+        && url.username().is_empty()
+        && url.password().is_none()
+        && url.fragment().is_none()
+}
+
+pub fn worker_token_valid(token: &str) -> bool {
+    token.len() >= 32 && token.bytes().all(|b| b.is_ascii_graphic())
+}
+
 impl Config {
     pub fn validate(&self) -> Result<()> {
-        ensure!(
-            !self.region.is_empty()
-                && self
-                    .region
-                    .bytes()
-                    .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-'),
-            "invalid region"
-        );
+        ensure!(valid_region(&self.region), "invalid region");
         ensure!(
             is_account(&self.account_id),
             "account_id must contain 12 digits"
@@ -76,11 +149,65 @@ impl Config {
         }
         for (arn, role) in &self.roles {
             ensure!(valid_role(arn), "invalid role ARN");
-            ensure!(
-                valid_access_key(&role.credentials.access_key)
-                    && !role.credentials.secret_key.is_empty(),
-                "invalid SQS credentials"
-            );
+            if !role.queues.is_empty() || role.credentials.is_some() {
+                ensure!(
+                    role.credentials.as_ref().is_some_and(
+                        |c| valid_access_key(&c.access_key) && !c.secret_key.is_empty()
+                    ),
+                    "invalid SQS credentials"
+                );
+            }
+            let prefix = format!("arn:weeny:scheduler:{}:{}:", self.region, self.account_id);
+            for (arn, target) in &role.https_targets {
+                ensure!(
+                    arn.starts_with(&prefix) && target_kind(arn)? == TargetKind::Https,
+                    "invalid HTTPS target ARN"
+                );
+                ensure!(
+                    valid_url(&target.url) && target.url.scheme() == "https",
+                    "HTTPS target requires an HTTPS URL"
+                );
+                ensure!(
+                    !target.content_type.is_empty()
+                        && target
+                            .content_type
+                            .parse::<reqwest::header::HeaderValue>()
+                            .is_ok(),
+                    "invalid HTTPS target content type"
+                );
+                ensure!(
+                    target
+                        .bearer_token
+                        .as_ref()
+                        .is_none_or(|token| !token.is_empty()
+                            && token.bytes().all(|b| b.is_ascii_graphic())),
+                    "invalid HTTPS bearer token"
+                );
+            }
+            for (arn, target) in &role.process_targets {
+                ensure!(
+                    arn.starts_with(&prefix) && target_kind(arn)? == TargetKind::Process,
+                    "invalid process target ARN"
+                );
+                let url = &target.worker_url;
+                let loopback = match url.host() {
+                    Some(url::Host::Ipv4(ip)) => ip.is_loopback(),
+                    Some(url::Host::Ipv6(ip)) => ip.is_loopback(),
+                    _ => false,
+                };
+                ensure!(
+                    valid_url(url)
+                        && (url.scheme() == "https" || (url.scheme() == "http" && loopback))
+                        && url.path() == "/"
+                        && url.query().is_none(),
+                    "worker URL must be an HTTPS origin or a loopback HTTP origin"
+                );
+                ensure!(valid_name(&target.job), "invalid worker job name");
+                ensure!(
+                    worker_token_valid(&target.token),
+                    "worker token must contain at least 32 printable non-space bytes"
+                );
+            }
             for (arn, q) in &role.queues {
                 let (region, account, name) = queue_arn(arn)?;
                 let url = reqwest::Url::parse(&q.url)?;
@@ -125,19 +252,29 @@ impl Config {
             self.principals[access].roles.contains(role),
             "execution role is not granted to this credential"
         );
-        let queues = &self.roles[role].queues;
-        let queue = queues
-            .get(&target.arn)
-            .ok_or_else(|| anyhow::anyhow!("target queue is not granted to this execution role"))?;
-        if target.arn.ends_with(".fifo") {
-            ensure!(
-                queue.content_based_deduplication,
-                "FIFO target requires content-based deduplication"
-            );
+        let role = &self.roles[role];
+        match target_kind(&target.arn)? {
+            TargetKind::Queue => {
+                let queue = role.queues.get(&target.arn).ok_or_else(|| {
+                    anyhow::anyhow!("target queue is not granted to this execution role")
+                })?;
+                ensure!(
+                    !target.arn.ends_with(".fifo") || queue.content_based_deduplication,
+                    "FIFO target requires content-based deduplication"
+                );
+            }
+            TargetKind::Https => ensure!(
+                role.https_targets.contains_key(&target.arn),
+                "HTTPS target is not granted to this execution role"
+            ),
+            TargetKind::Process => ensure!(
+                role.process_targets.contains_key(&target.arn),
+                "process target is not granted to this execution role"
+            ),
         }
         if let Some(dlq) = &target.dead_letter_config {
             ensure!(
-                queues.contains_key(&dlq.arn),
+                role.queues.contains_key(&dlq.arn),
                 "dead-letter queue is not granted to this execution role"
             );
         }
@@ -378,31 +515,38 @@ impl Definition {
 
 impl Target {
     fn validate(&self) -> Result<()> {
-        let (_, _, queue) = queue_arn(&self.arn)?;
+        let kind = target_kind(&self.arn)?;
         ensure!(valid_role(&self.role_arn), "invalid RoleArn");
-        let is_fifo = queue.ends_with(".fifo");
-        match self
-            .sqs_parameters
-            .as_ref()
-            .and_then(|p| p.message_group_id.as_ref())
-        {
-            Some(id) => ensure!(
-                is_fifo
-                    && (1..=128).contains(&id.len())
-                    && id.bytes().all(|b| b.is_ascii_graphic()),
-                "SqsParameters.MessageGroupId requires FIFO and 1–128 ASCII letters, digits or punctuation"
-            ),
-            None => ensure!(
-                !is_fifo,
-                "FIFO target requires SqsParameters.MessageGroupId"
-            ),
+        if kind == TargetKind::Queue {
+            let is_fifo = self.arn.ends_with(".fifo");
+            match self
+                .sqs_parameters
+                .as_ref()
+                .and_then(|p| p.message_group_id.as_ref())
+            {
+                Some(id) => ensure!(
+                    is_fifo
+                        && (1..=128).contains(&id.len())
+                        && id.bytes().all(|b| b.is_ascii_graphic()),
+                    "SqsParameters.MessageGroupId requires FIFO and 1–128 ASCII letters, digits or punctuation"
+                ),
+                None => ensure!(
+                    !is_fifo,
+                    "FIFO target requires SqsParameters.MessageGroupId"
+                ),
+            }
+        } else {
+            ensure!(
+                self.sqs_parameters.is_none(),
+                "SqsParameters requires an SQS target"
+            );
         }
         if let Some(input) = &self.input {
             ensure!(
                 (1..=262_144).contains(&input.len()),
-                "SQS Input must contain 1–262144 bytes"
+                "Input must contain 1–262144 bytes"
             );
-            ensure!(input.chars().all(|c| matches!(c, '\x09' | '\x0a' | '\x0d' | '\u{20}'..='\u{d7ff}' | '\u{e000}'..='\u{fffd}' | '\u{10000}'..='\u{10ffff}')), "SQS Input contains invalid characters");
+            ensure!(input.chars().all(|c| matches!(c, '\x09' | '\x0a' | '\x0d' | '\u{20}'..='\u{d7ff}' | '\u{e000}'..='\u{fffd}' | '\u{10000}'..='\u{10ffff}')), "Input contains invalid characters");
         }
         if let Some(dlq) = &self.dead_letter_config {
             queue_arn(&dlq.arn)?;
