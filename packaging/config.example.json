@@ -1,0 +1,23 @@
+{
+  "region": "us-east-1",
+  "account_id": "000000000000",
+  "principals": {
+    "scheduler-local": {
+      "secret_key": "replace-with-a-random-scheduler-secret",
+      "roles": ["arn:aws:iam::000000000000:role/scheduler"]
+    }
+  },
+  "roles": {
+    "arn:aws:iam::000000000000:role/scheduler": {
+      "credentials": {
+        "access_key": "queue-local",
+        "secret_key": "replace-with-the-queue-secret"
+      },
+      "queues": {
+        "arn:aws:sqs:us-east-1:000000000000:jobs": {
+          "url": "http://127.0.0.1:9324/000000000000/jobs"
+        }
+      }
+    }
+  }
+}
