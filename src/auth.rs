@@ -149,21 +149,30 @@ pub fn verify<'a>(
     Some(access.to_owned())
 }
 
-pub fn sign_queue(
+pub fn sign_json(
     url: &reqwest::Url,
-    credentials: &crate::model::QueueCredentials,
+    credentials: &crate::model::AwsCredentials,
     region: &str,
-    action: &str,
+    service: &str,
+    target: &str,
     body: &[u8],
 ) -> anyhow::Result<HeaderMap> {
     let stamp = Utc::now().format("%Y%m%dT%H%M%SZ").to_string();
-    let scope = format!("{}/{region}/sqs/aws4_request", &stamp[..8]);
+    let scope = format!("{}/{region}/{service}/aws4_request", &stamp[..8]);
     let mut headers = HeaderMap::new();
     let host = &url[url::Position::BeforeHost..url::Position::AfterPort];
     headers.insert("host", host.parse()?);
-    headers.insert("content-type", "application/x-amz-json-1.0".parse()?);
+    headers.insert(
+        "content-type",
+        if service == "events" {
+            "application/x-amz-json-1.1"
+        } else {
+            "application/x-amz-json-1.0"
+        }
+        .parse()?,
+    );
     headers.insert("x-amz-date", stamp.parse()?);
-    headers.insert("x-amz-target", format!("AmazonSQS.{action}").parse()?);
+    headers.insert("x-amz-target", target.parse()?);
     let mut signed = "content-type;host;x-amz-date;x-amz-target";
     if let Some(token) = &credentials.session_token {
         headers.insert("x-amz-security-token", token.parse()?);
@@ -176,7 +185,7 @@ pub fn sign_queue(
         signed,
         &digest(body),
     )
-    .ok_or_else(|| anyhow::anyhow!("invalid SQS signing headers"))?;
+    .ok_or_else(|| anyhow::anyhow!("invalid AWS signing headers"))?;
     let to_sign = format!("AWS4-HMAC-SHA256\n{stamp}\n{scope}\n{hash}");
     let signature = hex::encode(
         mac(&signature_key(&credentials.secret_key, &scope), &to_sign)
