@@ -893,11 +893,16 @@ pub async fn work_due(db: &Database) -> Result<(bool, bool)> {
     .await
 }
 
-pub fn schedule_response(schedule: Schedule, summary: bool) -> Result<Value> {
+pub fn schedule_response(mut schedule: Schedule, summary: bool) -> Result<Value> {
     let mut value = if summary {
         json!({"GroupName":schedule.definition.group_name,"State":schedule.definition.state,
             "Target":{"Arn":schedule.definition.target.arn}})
     } else {
+        schedule
+            .definition
+            .target
+            .retry_policy
+            .get_or_insert_default();
         serde_json::to_value(schedule.definition)?
     };
     value["Arn"] = json!(schedule.arn);
@@ -913,7 +918,13 @@ pub fn group_response(name: &str, arn: &str, created: i64, deleting: Option<i64>
     } else {
         "ACTIVE"
     };
-    json!({"Name":name,"Arn":arn,"State":state,"CreationDate":unix_seconds(created),"LastModificationDate":unix_seconds(deleting.unwrap_or(created))})
+    let mut response = json!({"Name": name, "Arn": arn, "State": state});
+    // The AWS-owned default group has no creation or modification dates.
+    if name != "default" {
+        response["CreationDate"] = json!(unix_seconds(created));
+        response["LastModificationDate"] = json!(unix_seconds(deleting.unwrap_or(created)));
+    }
+    response
 }
 
 pub fn history(conn: &Connection, limit: usize, before: Option<(i64, String)>) -> Result<Value> {
