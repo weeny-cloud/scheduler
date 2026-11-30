@@ -300,6 +300,7 @@ fn prepare(app: &App, access: &str, mut p: Parsed) -> ApiResult<Request> {
             mutation,
             token,
             time,
+            aws_lifecycle: true,
         }))
     };
     let query = |q| Ok(Request::Read(q));
@@ -587,13 +588,14 @@ fn read(conn: &Connection, query: Query) -> Result<Answer> {
         }
         Query::Group { name } => Ok(conn
             .query_row(
-                "SELECT arn,created FROM groups WHERE name=?1",
+                "SELECT g.arn,g.created,d.requested FROM groups g LEFT JOIN deleting_groups d USING(name) WHERE g.name=?1",
                 [&name],
                 |r| {
                     Ok(Answer::ok(store::group_response(
                         &name,
                         &r.get::<_, String>(0)?,
                         r.get(1)?,
+                        r.get(2)?,
                     )))
                 },
             )
@@ -611,13 +613,14 @@ fn read(conn: &Connection, query: Query) -> Result<Answer> {
             })
         }
         Query::ListGroups { page } => {
-            let mut stmt = conn.prepare("SELECT name,arn,created FROM groups WHERE name > ?1 AND substr(name,1,length(?2))=?2 ORDER BY name LIMIT ?3")?;
+            let mut stmt = conn.prepare("SELECT g.name,g.arn,g.created,d.requested FROM groups g LEFT JOIN deleting_groups d USING(name) WHERE g.name > ?1 AND substr(g.name,1,length(?2))=?2 ORDER BY g.name LIMIT ?3")?;
             let rows = stmt
                 .query_map(params![page.before.0, page.prefix, page.limit + 1], |r| {
                     Ok(store::group_response(
                         &r.get::<_, String>(0)?,
                         &r.get::<_, String>(1)?,
                         r.get(2)?,
+                        r.get(3)?,
                     ))
                 })?
                 .collect::<rusqlite::Result<Vec<_>>>()?;

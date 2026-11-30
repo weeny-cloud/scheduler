@@ -82,7 +82,13 @@ impl<'de> Visitor<'de> for Tables<'_> {
         }
         for ((table, _), present) in SNAPSHOT_TABLES.iter().zip(seen) {
             if !present {
-                return Err(de::Error::missing_field(table));
+                if *table == "deleting_groups" {
+                    self.0
+                        .execute("DELETE FROM deleting_groups", [])
+                        .map_err(de::Error::custom)?;
+                } else {
+                    return Err(de::Error::missing_field(table));
+                }
             }
         }
         Ok(())

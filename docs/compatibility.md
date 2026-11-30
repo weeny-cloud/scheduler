@@ -4,9 +4,9 @@ The service implements the Scheduler REST JSON management protocol. Set the SDK 
 
 | API | Supported behavior |
 | --- | --- |
-| CreateSchedule, UpdateSchedule, GetSchedule, DeleteSchedule | Named schedules in `default` or an explicit group. PUT replaces optional fields with supplied values or defaults. Create, update, and delete use a durable, principal-scoped `ClientToken` for 24 hours. |
+| CreateSchedule, UpdateSchedule, GetSchedule, DeleteSchedule | Named schedules in `default` or an explicit group. PUT replaces optional fields with supplied values or defaults. An existing schedule name conflicts on create even with the original `ClientToken`. Update and delete use a durable, principal-scoped token for 24 hours. |
 | ListSchedules | `GroupName`, `NamePrefix`, `State`, `MaxResults`, and `NextToken`. |
-| CreateScheduleGroup, GetScheduleGroup, DeleteScheduleGroup, ListScheduleGroups | Default group, prefix filtering and pagination, group create/delete idempotency, and cascading deletion. Group deletion completes in the request. |
+| CreateScheduleGroup, GetScheduleGroup, DeleteScheduleGroup, ListScheduleGroups | Default group, prefix filtering and pagination, name conflicts on repeated creates, and cascading deletion. A deleting group remains visible as `DELETING` until its schedules and the group are removed. |
 | TagResource, UntagResource, ListTagsForResource | Tags on schedule groups. Tag names are case-sensitive. |
 
 Schedule fields include `Description`, `ActionAfterCompletion`, `GroupName`, `ScheduleExpression`, `ScheduleExpressionTimezone`, `StartDate`, `EndDate`, `State`, `FlexibleTimeWindow`, and `Target`. SDK timestamps are epoch seconds. `at` uses local wall time and ignores schedule bounds. Rate days are 24 hours. AWS cron uses six fields and supports lists, ranges, steps, names, `?`, `L`, `W`, and `#`. Cron skips nonexistent DST wall times and evaluates ambiguous times once at the later instant. Flexible windows choose a stable offset up to the requested window and the configured event-age deadline. Start/end bounds and calendar years are supported through 2199.
@@ -42,6 +42,6 @@ The body is unchanged apart from the AWS context substitutions for schedule ARN,
 
 The DLQ message body describes the failed SQS request. Attributes report the schedule, occurrence ID, and failure cause. The `ERROR_MESSAGE` value uses a sanitized status and code. Large failed requests can have the embedded input truncated and are marked with `IS_PAYLOAD_TRUNCATED`.
 
-The repo includes [the AWS SDK behavior suite](../tests/contract.py) for the common contract. IAM policy evaluation, STS role assumption, temporary inbound SigV4 session keys, KMS, universal targets, AWS throttling quotas, and AWS partition variants are outside this implementation. Weeny's immediate group deletion, exact dispatch timing, ledger, and downtime behavior are documented separately.
+The repo includes [the AWS SDK behavior suite](../tests/contract.py) for the common contract. IAM policy evaluation, STS role assumption, temporary inbound SigV4 session keys, KMS, universal targets, AWS throttling quotas, and AWS partition variants are outside this implementation. Weeny's exact dispatch timing, ledger, and downtime behavior are documented separately.
 
 [Scheduler API reference](https://docs.aws.amazon.com/scheduler/latest/APIReference/API_Operations.html) · [Schedule types](https://docs.aws.amazon.com/scheduler/latest/UserGuide/schedule-types.html) · [SQS parameters](https://docs.aws.amazon.com/scheduler/latest/APIReference/API_SqsParameters.html) · [Dead-letter events](https://docs.aws.amazon.com/scheduler/latest/UserGuide/configuring-schedule-dlq.html)

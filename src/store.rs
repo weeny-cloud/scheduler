@@ -19,6 +19,8 @@ const SCHEMA: &str = "
 CREATE TABLE IF NOT EXISTS raft_meta (key TEXT PRIMARY KEY, value BLOB NOT NULL);
 CREATE TABLE IF NOT EXISTS raft_log (idx INTEGER PRIMARY KEY, entry BLOB NOT NULL);
 CREATE TABLE IF NOT EXISTS groups (name TEXT PRIMARY KEY, arn TEXT NOT NULL UNIQUE, created INTEGER NOT NULL, tags TEXT NOT NULL);
+CREATE TABLE IF NOT EXISTS deleting_groups (name TEXT PRIMARY KEY, requested INTEGER NOT NULL);
+CREATE INDEX IF NOT EXISTS deleting_groups_due ON deleting_groups(requested,name);
 CREATE TABLE IF NOT EXISTS schedules (
     group_name TEXT NOT NULL, name TEXT NOT NULL, schedule TEXT NOT NULL, revision TEXT NOT NULL, next_at INTEGER,
     PRIMARY KEY(group_name,name)
@@ -47,7 +49,14 @@ CREATE TABLE IF NOT EXISTS tokens (
 CREATE INDEX IF NOT EXISTS tokens_expiry ON tokens(expires);
 ";
 
-const APP_TABLES: &[&str] = &["groups", "schedules", "runs", "attempts", "tokens"];
+const APP_TABLES: &[&str] = &[
+    "groups",
+    "schedules",
+    "runs",
+    "attempts",
+    "tokens",
+    "deleting_groups",
+];
 
 impl Database {
     pub fn open(path: &Path) -> Result<Self> {
@@ -133,6 +142,10 @@ impl Database {
                 ensure!(existing == 0, "restore requires a new data directory");
             }
             for table in APP_TABLES {
+                if *table == "deleting_groups"
+                    && !tx.query_row("SELECT EXISTS(SELECT 1 FROM source.sqlite_master WHERE type='table' AND name=?1)", [table], |r| r.get::<_,bool>(0))? {
+                    continue;
+                }
                 tx.execute(
                     &format!("INSERT INTO {table} SELECT * FROM source.{table}"),
                     [],
@@ -177,7 +190,7 @@ impl Answer {
     pub fn missing() -> Self {
         Self::error(404, "ResourceNotFoundException", "Resource does not exist")
     }
-    pub fn conflict(msg: &str) -> Self {
+    pub fn conflict(msg: impl Into<String>) -> Self {
         Self::error(409, "ConflictException", msg)
     }
     pub fn unavailable() -> Self {
@@ -228,6 +241,8 @@ pub enum Command {
         mutation: Mutation,
         token: Option<Idempotency>,
         time: i64,
+        #[serde(default)]
+        aws_lifecycle: bool,
     },
     Claim {
         time: i64,
@@ -284,8 +299,10 @@ pub fn apply(tx: &Transaction<'_>, command: Command) -> Result<Answer> {
             mutation,
             token,
             time,
-        } => manage(tx, mutation, token, time),
+            aws_lifecycle,
+        } => manage(tx, mutation, token, time, aws_lifecycle),
         Command::Claim { time, limit } => {
+            sweep_deleting_groups(tx, time)?;
             materialize(tx, time, 128)?;
             Ok(Answer::ok(serde_json::to_value(claim(tx, time, limit)?)?))
         }
@@ -301,7 +318,15 @@ fn manage(
     mutation: Mutation,
     token: Option<Idempotency>,
     time: i64,
+    aws_lifecycle: bool,
 ) -> Result<Answer> {
+    let manages_names = matches!(
+        &mutation,
+        Mutation::PutSchedule { update: false, .. }
+            | Mutation::PutGroup { .. }
+            | Mutation::DeleteGroup { .. }
+    );
+    let token = token.filter(|_| !(aws_lifecycle && manages_names));
     tx.execute("DELETE FROM tokens WHERE expires <= ?1", [time])?;
     if let Some(t) = &token {
         let existing = tx.query_row("SELECT fingerprint,answer FROM tokens WHERE access=?1 AND operation=?2 AND token=?3",
@@ -314,7 +339,7 @@ fn manage(
             });
         }
     }
-    let answer = mutate(tx, mutation, time)?;
+    let answer = mutate(tx, mutation, time, aws_lifecycle)?;
     if let Some(t) = token.filter(|_| answer.status == 200) {
         tx.execute(
             "INSERT INTO tokens VALUES(?1,?2,?3,?4,?5,?6)",
@@ -331,7 +356,12 @@ fn manage(
     Ok(answer)
 }
 
-fn mutate(tx: &Transaction<'_>, mutation: Mutation, time: i64) -> Result<Answer> {
+fn mutate(
+    tx: &Transaction<'_>,
+    mutation: Mutation,
+    time: i64,
+    aws_lifecycle: bool,
+) -> Result<Answer> {
     match mutation {
         Mutation::PutSchedule {
             mut schedule,
@@ -345,6 +375,15 @@ fn mutate(tx: &Transaction<'_>, mutation: Mutation, time: i64) -> Result<Answer>
             if !group_exists {
                 return Ok(Answer::missing());
             }
+            if tx.query_row(
+                "SELECT EXISTS(SELECT 1 FROM deleting_groups WHERE name=?1)",
+                [group],
+                |r| r.get::<_, bool>(0),
+            )? {
+                return Ok(Answer::conflict(format!(
+                    "Schedule group {group} is being deleted."
+                )));
+            }
             let previous = tx
                 .query_row(
                     "SELECT schedule,next_at FROM schedules WHERE group_name=?1 AND name=?2",
@@ -356,7 +395,7 @@ fn mutate(tx: &Transaction<'_>, mutation: Mutation, time: i64) -> Result<Answer>
                 return Ok(if update {
                     Answer::missing()
                 } else {
-                    Answer::conflict("Schedule already exists")
+                    Answer::conflict(format!("Schedule {} already exists.", schedule.name))
                 });
             }
             let definition = &schedule.definition;
@@ -420,7 +459,9 @@ fn mutate(tx: &Transaction<'_>, mutation: Mutation, time: i64) -> Result<Answer>
                 params![name, arn, time, serde_json::to_string(&tags)?],
             )? == 0
             {
-                return Ok(Answer::conflict("Schedule group already exists"));
+                return Ok(Answer::conflict(format!(
+                    "Schedule group {name} already exists."
+                )));
             }
             Ok(Answer::ok(json!({"ScheduleGroupArn":arn})))
         }
@@ -429,6 +470,25 @@ fn mutate(tx: &Transaction<'_>, mutation: Mutation, time: i64) -> Result<Answer>
                 return Ok(Answer::invalid(
                     "The default schedule group cannot be deleted",
                 ));
+            }
+            if aws_lifecycle {
+                let changed = tx.execute(
+                    "INSERT OR IGNORE INTO deleting_groups SELECT name,?2 FROM groups WHERE name=?1",
+                    params![name,time],
+                )?;
+                if changed != 0 {
+                    return Ok(Answer::ok(json!({})));
+                }
+                let pending = tx.query_row(
+                    "SELECT EXISTS(SELECT 1 FROM deleting_groups WHERE name=?1)",
+                    [&name],
+                    |r| r.get::<_, bool>(0),
+                )?;
+                return Ok(if pending {
+                    Answer::conflict(format!("Schedule group {name} is being deleted."))
+                } else {
+                    Answer::missing()
+                });
             }
             if tx.execute("DELETE FROM groups WHERE name=?1", [&name])? == 0 {
                 return Ok(Answer::missing());
@@ -461,6 +521,37 @@ fn mutate(tx: &Transaction<'_>, mutation: Mutation, time: i64) -> Result<Answer>
             Ok(Answer::ok(json!({})))
         }
     }
+}
+
+const GROUP_DELETE_DELAY_MS: i64 = 250;
+
+fn sweep_deleting_groups(tx: &Transaction<'_>, time: i64) -> Result<()> {
+    let group = tx
+        .prepare_cached(
+            "SELECT name FROM deleting_groups WHERE requested<=?1 ORDER BY requested,name LIMIT 1",
+        )?
+        .query_row([time.saturating_sub(GROUP_DELETE_DELAY_MS)], |r| {
+            r.get::<_, String>(0)
+        })
+        .optional()?;
+    let Some(group) = group else {
+        return Ok(());
+    };
+    tx.execute(
+        "DELETE FROM schedules WHERE group_name=?1 AND name IN
+        (SELECT name FROM schedules WHERE group_name=?1 ORDER BY name LIMIT 128)",
+        [&group],
+    )?;
+    let remaining = tx.query_row(
+        "SELECT EXISTS(SELECT 1 FROM schedules WHERE group_name=?1)",
+        [&group],
+        |r| r.get::<_, bool>(0),
+    )?;
+    if !remaining {
+        tx.execute("DELETE FROM groups WHERE name=?1", [&group])?;
+        tx.execute("DELETE FROM deleting_groups WHERE name=?1", [&group])?;
+    }
+    Ok(())
 }
 
 fn next_occurrence(definition: &Definition, from: i64, anchor: i64) -> Result<Option<i64>> {
@@ -746,10 +837,12 @@ fn finish(
 
 pub async fn has_work(db: &Database) -> Result<bool> {
     db.run(|conn| {
+        let time = now();
         Ok(conn.query_row(
             "SELECT EXISTS(SELECT 1 FROM schedules WHERE next_at <= ?1)
-        OR EXISTS(SELECT 1 FROM runs WHERE outcome IS NULL AND available <= ?1)",
-            [now()],
+        OR EXISTS(SELECT 1 FROM runs WHERE outcome IS NULL AND available <= ?1)
+        OR EXISTS(SELECT 1 FROM deleting_groups WHERE requested <= ?2)",
+            params![time, time.saturating_sub(GROUP_DELETE_DELAY_MS)],
             |r| r.get(0),
         )?)
     })
@@ -770,8 +863,13 @@ pub fn schedule_response(schedule: Schedule, summary: bool) -> Result<Value> {
     Ok(value)
 }
 
-pub fn group_response(name: &str, arn: &str, created: i64) -> Value {
-    json!({"Name":name,"Arn":arn,"State":"ACTIVE","CreationDate":unix_seconds(created),"LastModificationDate":unix_seconds(created)})
+pub fn group_response(name: &str, arn: &str, created: i64, deleting: Option<i64>) -> Value {
+    let state = if deleting.is_some() {
+        "DELETING"
+    } else {
+        "ACTIVE"
+    };
+    json!({"Name":name,"Arn":arn,"State":state,"CreationDate":unix_seconds(created),"LastModificationDate":unix_seconds(deleting.unwrap_or(created))})
 }
 
 pub fn history(conn: &Connection, limit: usize, before: Option<(i64, String)>) -> Result<Value> {
@@ -821,6 +919,62 @@ mod tests {
     use super::*;
 
     #[test]
+    fn group_deletion_survives_backup_and_sweeps_in_bounded_batches() -> Result<()> {
+        let dir = std::env::temp_dir().join(format!("scheduler-delete-test-{}", Uuid::new_v4()));
+        std::fs::create_dir(&dir)?;
+        let result = (|| -> Result<()> {
+            let database = Database::open(&dir.join("original.sqlite"))?;
+            let group = "pending";
+            {
+                let mut conn = database.0.lock().unwrap();
+                let tx = conn.transaction()?;
+                tx.execute("INSERT INTO groups VALUES(?1,'group',0,'[]')", [group])?;
+                for n in 0..129 {
+                    tx.execute("INSERT INTO schedules(group_name,name,schedule,revision) VALUES(?1,?2,'{}',?2)",
+                        params![group,n.to_string()])?;
+                }
+                let response = apply(
+                    &tx,
+                    Command::Manage {
+                        mutation: Mutation::DeleteGroup { name: group.into() },
+                        token: None,
+                        time: 1_000,
+                        aws_lifecycle: true,
+                    },
+                )?;
+                assert_eq!(response.status, 200);
+                tx.commit()?;
+            }
+            let backup = dir.join("backup.sqlite");
+            database.backup(&backup)?;
+            let restored = Database::open(&dir.join("restored.sqlite"))?;
+            restored.restore(&backup)?;
+            let mut conn = restored.0.lock().unwrap();
+            let tx = conn.transaction()?;
+            let count =
+                || tx.query_row("SELECT count(*) FROM schedules", [], |r| r.get::<_, i64>(0));
+            sweep_deleting_groups(&tx, 1_249)?;
+            assert_eq!(count()?, 129);
+            sweep_deleting_groups(&tx, 1_250)?;
+            assert_eq!(count()?, 1);
+            sweep_deleting_groups(&tx, 1_251)?;
+            assert_eq!(count()?, 0);
+            assert_eq!(
+                tx.query_row("SELECT count(*) FROM groups", [], |r| r.get::<_, i64>(0))?,
+                0
+            );
+            assert_eq!(
+                tx.query_row("SELECT count(*) FROM deleting_groups", [], |r| r
+                    .get::<_, i64>(0))?,
+                0
+            );
+            Ok(())
+        })();
+        std::fs::remove_dir_all(dir)?;
+        result
+    }
+
+    #[test]
     fn reenable_after_clock_correction_keeps_occurrences_monotonic() -> Result<()> {
         let mut db = Connection::open_in_memory()?;
         db.execute_batch(SCHEMA)?;
@@ -847,6 +1001,7 @@ mod tests {
             let answer = apply(
                 &tx,
                 Command::Manage {
+                    aws_lifecycle: false,
                     mutation: Mutation::PutSchedule {
                         schedule: Box::new(schedule.clone()),
                         update,
@@ -912,6 +1067,7 @@ mod tests {
         let created = apply(
             &tx,
             Command::Manage {
+                aws_lifecycle: false,
                 mutation: Mutation::PutSchedule {
                     schedule: Box::new(schedule),
                     update: false,

@@ -44,6 +44,8 @@ The first retry waits roughly one second, then backs off exponentially up to 60 
 
 ## Backup and restore
 
+Group deletion commits a `DELETING` marker before acknowledging the request. The leader removes schedules in bounded batches. Already materialized occurrences retain their captured targets and can finish normally. A backup and restore preserves pending group deletions. Upgrade all voters before using the new management lifecycle. To roll back a cluster, finish pending deletions before taking the application backup for the previous binary.
+
 Take a logical application backup from the quorum-ready leader. The command takes a consistent SQLite snapshot, including pending occurrences, in-flight attempts, idempotency tokens and history. It strips local consensus metadata. Backups contain request input and are sensitive. The upgraded binary reads snapshots stored by the preceding binary and keeps the same Raft transfer format. Once a voter publishes a file-backed snapshot, use the logical backup and fresh-cluster restore procedure below to roll back to the preceding binary. Upgrade all voters before resuming traffic so they handle schedule changes consistently.
 
 ```sh
