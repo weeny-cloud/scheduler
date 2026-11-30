@@ -56,6 +56,12 @@ def conflict(fn, message=None, **kwargs):
 
 def run(scheduler, sqs, role, queue_arn, queue_url, fifo_arn=None, fifo_url=None,
         timeout=140, timer_delay=12, weeny=False):
+    default_group = scheduler.get_schedule_group(Name="default")
+    assert default_group["Name"] == "default" and default_group["State"] == "ACTIVE"
+    assert {"CreationDate", "LastModificationDate"}.isdisjoint(default_group)
+    listed_default = scheduler.list_schedule_groups(NamePrefix="default")["ScheduleGroups"]
+    default_listing = next(group for group in listed_default if group["Name"] == "default")
+    assert {"CreationDate", "LastModificationDate"}.isdisjoint(default_listing)
     prefix = f"compat-{uuid.uuid4().hex[:12]}"
     group = f"{prefix}-group"
     later_group = f"{prefix}-second-group"
@@ -70,7 +76,9 @@ def run(scheduler, sqs, role, queue_arn, queue_url, fifo_arn=None, fifo_url=None
         listed = [g["Name"] for page in scheduler.get_paginator("list_schedule_groups").paginate(
                   NamePrefix=prefix, PaginationConfig={"PageSize": 1}) for g in page["ScheduleGroups"]]
         assert set(listed) == {group, later_group}, listed
-        assert scheduler.get_schedule_group(Name=group)["Arn"] == arn
+        named_group = scheduler.get_schedule_group(Name=group)
+        assert named_group["Arn"] == arn
+        assert {"CreationDate", "LastModificationDate"} <= named_group.keys()
         scheduler.tag_resource(ResourceArn=arn, Tags=[{"Key": "another key", "Value": "updated"}])
         assert {t["Key"] for t in scheduler.list_tags_for_resource(ResourceArn=arn)["Tags"]} == {"source", "another key"}
         scheduler.untag_resource(ResourceArn=arn, TagKeys=["source", "another key"])
@@ -90,7 +98,28 @@ def run(scheduler, sqs, role, queue_arn, queue_url, fifo_arn=None, fifo_url=None
                             ScheduleExpressionTimezone="UTC", Target=target)
             scheduler.create_schedule(ClientToken=f"{prefix}-{name}", **schedule)
             conflict(scheduler.create_schedule, ClientToken=f"{prefix}-{name}", **schedule)
-            assert scheduler.get_schedule(Name=name, GroupName=group)["State"] == "DISABLED"
+            stored = scheduler.get_schedule(Name=name, GroupName=group)
+            assert stored["State"] == "DISABLED"
+            assert stored["Target"]["RetryPolicy"] == {
+                "MaximumEventAgeInSeconds": 86400, "MaximumRetryAttempts": 185,
+            }
+            if weeny:
+                expired = dict(schedule, EndDate=dt.datetime.now(dt.timezone.utc) - dt.timedelta(minutes=2))
+                for operation, request in (
+                    (scheduler.create_schedule, dict(expired, Name="expired-" + name)),
+                    (scheduler.update_schedule, expired),
+                ):
+                    try:
+                        operation(**request)
+                    except ClientError as exc:
+                        assert exc.response["Error"]["Code"] == "ValidationException"
+                        assert exc.response["Error"]["Message"] == (
+                            "The StartDate you specify must come before the EndDate."
+                        )
+                    else:
+                        raise AssertionError("accepted a recurring schedule with a past EndDate")
+                missing(scheduler.get_schedule, Name="expired-" + name, GroupName=group)
+                assert "EndDate" not in scheduler.get_schedule(Name=name, GroupName=group)
             listed = scheduler.list_schedules(GroupName=group, NamePrefix=name, State="DISABLED")
             assert [item["Name"] for item in listed["Schedules"]] == [name]
             first_edit = dict(schedule, Description="first", ClientToken=f"{prefix}-{name}-edit")

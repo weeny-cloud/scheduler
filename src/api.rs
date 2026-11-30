@@ -321,7 +321,7 @@ fn prepare(app: &App, access: &str, mut p: Parsed) -> ApiResult<Request> {
             let definition: Definition =
                 serde_json::from_value(p.body).map_err(|e| Answer::invalid(e.to_string()))?;
             definition
-                .validate()
+                .validate(time)
                 .map_err(|e| Answer::invalid(e.to_string()))?;
             config
                 .authorize(access, &definition.target)

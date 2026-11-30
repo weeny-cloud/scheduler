@@ -513,7 +513,7 @@ pub fn now() -> i64 {
 }
 
 impl Definition {
-    pub fn validate(&self) -> Result<()> {
+    pub fn validate(&self, time: i64) -> Result<()> {
         ensure!(valid_name(&self.group_name), "invalid schedule group name");
         ensure!(
             self.description
@@ -525,15 +525,22 @@ impl Definition {
             (1..=50).contains(&self.schedule_expression_timezone.len()),
             "invalid timezone length"
         );
-        self.expression()?;
+        let expression = self.expression()?;
         for date in [self.start_date, self.end_date].into_iter().flatten() {
             ensure!(
                 (0.0..7_258_118_400.0).contains(&date),
                 "schedule bounds must be between 1970 and 2199"
             );
         }
-        if let (Some(start), Some(end)) = (self.start_date, self.end_date) {
-            ensure!(start <= end, "StartDate is later than EndDate");
+        if let Some(end) = self.end_date {
+            let invalid = match self.start_date {
+                Some(start) => start > end,
+                None => !matches!(expression, Expression::At(_)) && unix_seconds(time) >= end,
+            };
+            ensure!(
+                !invalid,
+                "The StartDate you specify must come before the EndDate."
+            );
         }
         match (
             self.flexible_time_window.mode,
