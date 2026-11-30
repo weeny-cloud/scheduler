@@ -131,7 +131,7 @@ impl Cluster {
                 .build()?,
             token: token.clone(),
         };
-        let store = Storage(db);
+        let store = Storage::open(db).await?;
         let raft = Raft::new(node_id, Arc::new(config), network, store.clone(), store).await?;
         Ok(Self {
             id: node_id,
