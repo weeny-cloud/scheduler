@@ -300,6 +300,7 @@ fn prepare(app: &App, access: &str, mut p: Parsed) -> ApiResult<Request> {
             mutation,
             token,
             time,
+            aws_lifecycle: true,
         }))
     };
     let query = |q| Ok(Request::Read(q));
@@ -570,6 +571,9 @@ impl Page {
 fn read(conn: &Connection, query: Query) -> Result<Answer> {
     match query {
         Query::Schedule { group, name } => {
+            if store::group_status(conn, &group)?.is_none() {
+                return Ok(Answer::missing_group(&group));
+            }
             let raw = conn
                 .query_row(
                     "SELECT schedule FROM schedules WHERE group_name=?1 AND name=?2",
@@ -582,48 +586,55 @@ fn read(conn: &Connection, query: Query) -> Result<Answer> {
                     serde_json::from_str(&raw)?,
                     false,
                 )?),
-                None => Answer::missing(),
+                None => Answer::missing_schedule(&name),
             })
         }
         Query::Group { name } => Ok(conn
             .query_row(
-                "SELECT arn,created FROM groups WHERE name=?1",
+                "SELECT g.arn,g.created,d.requested FROM groups g LEFT JOIN deleting_groups d USING(name) WHERE g.name=?1",
                 [&name],
                 |r| {
                     Ok(Answer::ok(store::group_response(
                         &name,
                         &r.get::<_, String>(0)?,
                         r.get(1)?,
+                        r.get(2)?,
                     )))
                 },
             )
             .optional()?
-            .unwrap_or_else(Answer::missing)),
+            .unwrap_or_else(|| Answer::missing_group(&name))),
         Query::Tags { arn } => {
             let raw = conn
-                .query_row("SELECT tags FROM groups WHERE arn=?1", [arn], |r| {
+                .query_row("SELECT tags FROM groups WHERE arn=?1", [&arn], |r| {
                     r.get::<_, String>(0)
                 })
                 .optional()?;
             Ok(match raw {
                 Some(tags) => Answer::ok(json!({"Tags":serde_json::from_str::<Value>(&tags)?})),
-                None => Answer::missing(),
+                None => Answer::missing_group(store::group_name(&arn)),
             })
         }
         Query::ListGroups { page } => {
-            let mut stmt = conn.prepare("SELECT name,arn,created FROM groups WHERE name > ?1 AND substr(name,1,length(?2))=?2 ORDER BY name LIMIT ?3")?;
+            let mut stmt = conn.prepare("SELECT g.name,g.arn,g.created,d.requested FROM groups g LEFT JOIN deleting_groups d USING(name) WHERE g.name > ?1 AND substr(g.name,1,length(?2))=?2 ORDER BY g.name LIMIT ?3")?;
             let rows = stmt
                 .query_map(params![page.before.0, page.prefix, page.limit + 1], |r| {
                     Ok(store::group_response(
                         &r.get::<_, String>(0)?,
                         &r.get::<_, String>(1)?,
                         r.get(2)?,
+                        r.get(3)?,
                     ))
                 })?
                 .collect::<rusqlite::Result<Vec<_>>>()?;
             Ok(page.finish("ScheduleGroups", rows))
         }
         Query::ListSchedules { page, group, state } => {
+            if let Some(group) = &group
+                && store::group_status(conn, group)?.is_none()
+            {
+                return Ok(Answer::missing_group(group));
+            }
             let label = state.map(|s| {
                 if s == model::State::Enabled {
                     "ENABLED"

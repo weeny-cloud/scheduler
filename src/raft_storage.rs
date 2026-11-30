@@ -373,6 +373,7 @@ fn save_snapshot(tx: rusqlite::Transaction<'_>, meta: &Meta, id: Uuid, file: &Fi
 // both strings and SQLite integers, including millisecond timestamps.
 const SNAPSHOT_TABLES: &[(&str, &str)] = &[
     ("groups", "name,arn,created,tags"),
+    ("deleting_groups", "name,requested"),
     ("schedules", "group_name,name,schedule,revision,next_at"),
     (
         "runs",

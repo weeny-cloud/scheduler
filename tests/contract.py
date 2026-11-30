@@ -32,13 +32,26 @@ def message_for(sqs, queue_url, text, timeout):
     raise AssertionError(f"no matching message within {timeout} seconds")
 
 
-def missing(fn, **kwargs):
+def missing(fn, message=None, **kwargs):
     try:
         fn(**kwargs)
     except ClientError as err:
         assert err.response["Error"]["Code"] == "ResourceNotFoundException", err
+        if message:
+            assert err.response["Error"]["Message"] == message, err
     else:
         raise AssertionError("resource should be missing")
+
+
+def conflict(fn, message=None, **kwargs):
+    try:
+        fn(**kwargs)
+    except ClientError as err:
+        assert err.response["Error"]["Code"] == "ConflictException", err
+        if message:
+            assert err.response["Error"]["Message"] == message, err
+    else:
+        raise AssertionError("existing resource must conflict even with the same ClientToken")
 
 
 def run(scheduler, sqs, role, queue_arn, queue_url, fifo_arn=None, fifo_url=None,
@@ -49,8 +62,10 @@ def run(scheduler, sqs, role, queue_arn, queue_url, fifo_arn=None, fifo_url=None
     arn = scheduler.create_schedule_group(Name=group, ClientToken=group,
                                            Tags=[{"Key": "source", "Value": "contract"}])["ScheduleGroupArn"]
     try:
-        assert scheduler.create_schedule_group(Name=group, ClientToken=group,
-                                                Tags=[{"Key": "source", "Value": "contract"}])["ScheduleGroupArn"] == arn
+        conflict(scheduler.create_schedule_group,
+                 message=f"Schedule group {arn} was modified concurrently.",
+                 Name=group, ClientToken=group,
+                 Tags=[{"Key": "source", "Value": "contract"}])
         scheduler.create_schedule_group(Name=later_group)
         listed = [g["Name"] for page in scheduler.get_paginator("list_schedule_groups").paginate(
                   NamePrefix=prefix, PaginationConfig={"PageSize": 1}) for g in page["ScheduleGroups"]]
@@ -73,11 +88,16 @@ def run(scheduler, sqs, role, queue_arn, queue_url, fifo_arn=None, fifo_url=None
                             ScheduleExpression="rate(1 day)", State="DISABLED",
                             FlexibleTimeWindow={"Mode": "OFF"},
                             ScheduleExpressionTimezone="UTC", Target=target)
-            result = scheduler.create_schedule(ClientToken=f"{prefix}-{name}", **schedule)
-            assert scheduler.create_schedule(ClientToken=f"{prefix}-{name}", **schedule)["ScheduleArn"] == result["ScheduleArn"]
+            scheduler.create_schedule(ClientToken=f"{prefix}-{name}", **schedule)
+            conflict(scheduler.create_schedule, ClientToken=f"{prefix}-{name}", **schedule)
             assert scheduler.get_schedule(Name=name, GroupName=group)["State"] == "DISABLED"
             listed = scheduler.list_schedules(GroupName=group, NamePrefix=name, State="DISABLED")
             assert [item["Name"] for item in listed["Schedules"]] == [name]
+            first_edit = dict(schedule, Description="first", ClientToken=f"{prefix}-{name}-edit")
+            scheduler.update_schedule(**first_edit)
+            scheduler.update_schedule(**dict(schedule, Description="second"))
+            scheduler.update_schedule(**first_edit)
+            assert scheduler.get_schedule(Name=name, GroupName=group)["Description"] == "first"
             schedule.update(State="ENABLED", ScheduleExpression=one_time(timer_delay))
             scheduler.update_schedule(**schedule)
             assert scheduler.get_schedule(Name=name, GroupName=group)["State"] == "ENABLED"
@@ -86,8 +106,33 @@ def run(scheduler, sqs, role, queue_arn, queue_url, fifo_arn=None, fifo_url=None
                 assert message["Attributes"]["MessageGroupId"] == prefix
             if weeny:
                 assert uuid.UUID(message["MessageAttributes"]["WeenyOccurrenceId"]["StringValue"])
-            scheduler.delete_schedule(Name=name, GroupName=group)
-            missing(scheduler.get_schedule, Name=name, GroupName=group)
+            delete = dict(Name=name, GroupName=group, ClientToken=f"{prefix}-{name}-delete")
+            scheduler.delete_schedule(**delete)
+            missing(scheduler.delete_schedule, message=f"Schedule {name} does not exist.", **delete)
+        # Deletion is observable and cascades to a schedule that remains in the group.
+        scheduler.create_schedule(Name="cascade", GroupName=later_group,
+            ScheduleExpression="rate(1 day)", State="DISABLED",
+            FlexibleTimeWindow={"Mode": "OFF"},
+            Target={"Arn": queue_arn, "RoleArn": role})
+        scheduler.delete_schedule_group(Name=later_group)
+        observed = False
+        until = time.monotonic() + timeout
+        while time.monotonic() < until:
+            try:
+                group_state = scheduler.get_schedule_group(Name=later_group)["State"]
+            except ClientError as err:
+                assert err.response["Error"]["Code"] == "ResourceNotFoundException", err
+                break
+            assert group_state == "DELETING", group_state
+            observed = True
+            time.sleep(.1)
+        else:
+            raise AssertionError("schedule group deletion did not finish")
+        if weeny:
+            assert observed, "DELETING was not observable"
+        missing_group = f"Schedule group {later_group} does not exist."
+        missing(scheduler.get_schedule, message=missing_group, Name="cascade", GroupName=later_group)
+        missing(scheduler.list_schedules, message=missing_group, GroupName=later_group)
         print(f"AWS SDK contract passed ({', '.join(item[0] for item in inputs)})", flush=True)
     finally:
         for name in (later_group, group):
