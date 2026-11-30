@@ -34,6 +34,7 @@ CREATE TABLE IF NOT EXISTS runs (
 );
 CREATE INDEX IF NOT EXISTS runs_due ON runs(available,id) WHERE outcome IS NULL;
 CREATE INDEX IF NOT EXISTS runs_revision ON runs(revision) WHERE outcome IS NULL;
+CREATE INDEX IF NOT EXISTS runs_revision_scheduled ON runs(revision,scheduled);
 CREATE INDEX IF NOT EXISTS runs_order ON runs(scheduled DESC,id DESC);
 CREATE TABLE IF NOT EXISTS attempts (
     id TEXT NOT NULL, number INTEGER NOT NULL, phase INTEGER NOT NULL, started INTEGER NOT NULL,
@@ -384,7 +385,14 @@ fn mutate(tx: &Transaction<'_>, mutation: Mutation, time: i64) -> Result<Answer>
                         {
                             None
                         } else {
-                            next_occurrence(definition, time, schedule.anchor)?
+                            let last_scheduled: Option<i64> = tx.query_row(
+                                "SELECT max(scheduled) FROM runs WHERE revision=?1",
+                                [schedule.revision.to_string()],
+                                |row| row.get(0),
+                            )?;
+                            let from = last_scheduled
+                                .map_or(time, |last| time.max(last.saturating_add(1)));
+                            next_occurrence(definition, from, schedule.anchor)?
                         };
                     }
                 }
@@ -471,8 +479,18 @@ fn materialize(tx: &Transaction<'_>, time: i64, limit: usize) -> Result<()> {
     for (raw, scheduled) in batch {
         let schedule: Schedule = serde_json::from_str(&raw)?;
         let id = occurrence_id(schedule.revision, scheduled);
-        tx.execute("INSERT INTO runs(id,arn,revision,scheduled,available,target) VALUES(?1,?2,?3,?4,?5,?6)",
-            params![id,schedule.arn,schedule.revision.to_string(),scheduled,first_delivery(&id,scheduled,&schedule.definition),serde_json::to_string(&schedule.definition.target)?])?;
+        tx.execute(
+            "INSERT INTO runs(id,arn,revision,scheduled,available,target)
+            VALUES(?1,?2,?3,?4,?5,?6) ON CONFLICT(id) DO NOTHING",
+            params![
+                id,
+                schedule.arn,
+                schedule.revision.to_string(),
+                scheduled,
+                first_delivery(&id, scheduled, &schedule.definition),
+                serde_json::to_string(&schedule.definition.target)?
+            ],
+        )?;
         let next = next_occurrence(&schedule.definition, scheduled + 1, schedule.anchor)?;
         tx.execute(
             "UPDATE schedules SET next_at=?1 WHERE group_name=?2 AND name=?3",
@@ -801,6 +819,71 @@ pub fn decode<T: DeserializeOwned>(bytes: &[u8]) -> Result<T> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn reenable_after_clock_correction_keeps_occurrences_monotonic() -> Result<()> {
+        let mut db = Connection::open_in_memory()?;
+        db.execute_batch(SCHEMA)?;
+        let tx = db.transaction()?;
+        tx.execute("INSERT INTO groups VALUES('default','default',0,'[]')", [])?;
+        let definition = serde_json::from_value(json!({
+            "ScheduleExpression": "rate(1 minute)",
+            "FlexibleTimeWindow": {"Mode":"OFF"},
+            "Target": {
+                "Arn":"arn:aws:sqs:us-east-1:000000000000:jobs",
+                "RoleArn":"arn:aws:iam::000000000000:role/test"
+            },
+        }))?;
+        let mut schedule = Schedule {
+            arn: "arn:aws:scheduler:us-east-1:000000000000:schedule/default/test".into(),
+            name: "test".into(),
+            definition,
+            revision: Uuid::new_v4(),
+            created: 10_000,
+            modified: 10_000,
+            anchor: 10_000,
+        };
+        let put = |schedule: &Schedule, update, time| -> Result<()> {
+            let answer = apply(
+                &tx,
+                Command::Manage {
+                    mutation: Mutation::PutSchedule {
+                        schedule: Box::new(schedule.clone()),
+                        update,
+                    },
+                    token: None,
+                    time,
+                },
+            )?;
+            assert_eq!(answer.status, 200);
+            Ok(())
+        };
+        put(&schedule, false, 10_000)?;
+        materialize(&tx, 10_000, 1)?;
+        materialize(&tx, 70_000, 1)?;
+        schedule.definition.state = State::Disabled;
+        put(&schedule, true, 71_000)?;
+        schedule.definition.state = State::Enabled;
+        put(&schedule, true, 68_000)?;
+        let cursor = || {
+            tx.query_row("SELECT next_at FROM schedules", [], |row| {
+                row.get::<_, i64>(0)
+            })
+        };
+        assert_eq!(cursor()?, 130_000);
+
+        // A cursor already saved by an older binary may still point at an existing run.
+        tx.execute("UPDATE schedules SET next_at=70000", [])?;
+        materialize(&tx, 70_000, 1)?;
+        assert_eq!(cursor()?, 130_000);
+        materialize(&tx, 130_000, 1)?;
+        let times = tx
+            .prepare("SELECT scheduled FROM runs ORDER BY scheduled")?
+            .query_map([], |row| row.get::<_, i64>(0))?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+        assert_eq!(times, [10_000, 70_000, 130_000]);
+        Ok(())
+    }
 
     #[test]
     fn late_occurrences_are_recorded_and_cannot_send_past_event_age() -> Result<()> {
