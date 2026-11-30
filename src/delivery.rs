@@ -19,10 +19,12 @@ pub async fn run(engine: Engine, config: Arc<Config>, client: reqwest::Client, c
             }
         }
         let capacity = concurrency.saturating_sub(workers.len());
-        if capacity != 0
-            && engine.may_dispatch()
-            && store::has_work(&engine.db).await.unwrap_or(false)
-        {
+        let (delivery, maintenance) = if engine.may_dispatch() {
+            store::work_due(&engine.db).await.unwrap_or_default()
+        } else {
+            (false, false)
+        };
+        if maintenance || (capacity != 0 && delivery) {
             let answer = engine
                 .write(Command::Claim {
                     time: model::now(),

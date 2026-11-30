@@ -190,6 +190,20 @@ impl Answer {
     pub fn missing() -> Self {
         Self::error(404, "ResourceNotFoundException", "Resource does not exist")
     }
+    pub fn missing_group(name: &str) -> Self {
+        Self::error(
+            404,
+            "ResourceNotFoundException",
+            format!("Schedule group {name} does not exist."),
+        )
+    }
+    pub fn missing_schedule(name: &str) -> Self {
+        Self::error(
+            404,
+            "ResourceNotFoundException",
+            format!("Schedule {name} does not exist."),
+        )
+    }
     pub fn conflict(msg: impl Into<String>) -> Self {
         Self::error(409, "ConflictException", msg)
     }
@@ -303,6 +317,9 @@ pub fn apply(tx: &Transaction<'_>, command: Command) -> Result<Answer> {
         } => manage(tx, mutation, token, time, aws_lifecycle),
         Command::Claim { time, limit } => {
             sweep_deleting_groups(tx, time)?;
+            if limit == 0 {
+                return Ok(Answer::ok(json!([])));
+            }
             materialize(tx, time, 128)?;
             Ok(Answer::ok(serde_json::to_value(claim(tx, time, limit)?)?))
         }
@@ -320,13 +337,9 @@ fn manage(
     time: i64,
     aws_lifecycle: bool,
 ) -> Result<Answer> {
-    let manages_names = matches!(
-        &mutation,
-        Mutation::PutSchedule { update: false, .. }
-            | Mutation::PutGroup { .. }
-            | Mutation::DeleteGroup { .. }
-    );
-    let token = token.filter(|_| !(aws_lifecycle && manages_names));
+    // The legacy path remains for already committed Raft entries. In the AWS
+    // lifecycle, a token is validated at ingress but does not cache mutations.
+    let token = token.filter(|_| !aws_lifecycle);
     tx.execute("DELETE FROM tokens WHERE expires <= ?1", [time])?;
     if let Some(t) = &token {
         let existing = tx.query_row("SELECT fingerprint,answer FROM tokens WHERE access=?1 AND operation=?2 AND token=?3",
@@ -368,21 +381,24 @@ fn mutate(
             update,
         } => {
             let group = &schedule.definition.group_name;
-            let group_exists = tx
-                .query_row("SELECT 1 FROM groups WHERE name=?1", [group], |_| Ok(()))
-                .optional()?
-                .is_some();
-            if !group_exists {
-                return Ok(Answer::missing());
-            }
-            if tx.query_row(
-                "SELECT EXISTS(SELECT 1 FROM deleting_groups WHERE name=?1)",
-                [group],
-                |r| r.get::<_, bool>(0),
-            )? {
-                return Ok(Answer::conflict(format!(
-                    "Schedule group {group} is being deleted."
-                )));
+            match group_status(tx, group)? {
+                None => {
+                    return Ok(if aws_lifecycle {
+                        Answer::missing_group(group)
+                    } else {
+                        Answer::missing()
+                    });
+                }
+                Some(true) if aws_lifecycle => {
+                    return Ok(if update {
+                        Answer::missing_group(group)
+                    } else {
+                        Answer::invalid(format!(
+                            "You cannot perform this operation because schedule group {group} is being deleted."
+                        ))
+                    });
+                }
+                Some(_) => {}
             }
             let previous = tx
                 .query_row(
@@ -392,7 +408,9 @@ fn mutate(
                 )
                 .optional()?;
             if update != previous.is_some() {
-                return Ok(if update {
+                return Ok(if update && aws_lifecycle {
+                    Answer::missing_schedule(&schedule.name)
+                } else if update {
                     Answer::missing()
                 } else {
                     Answer::conflict(format!("Schedule {} already exists.", schedule.name))
@@ -444,51 +462,59 @@ fn mutate(
             Ok(Answer::ok(json!({"ScheduleArn":schedule.arn})))
         }
         Mutation::DeleteSchedule { group, name } => {
+            if aws_lifecycle && group_status(tx, &group)?.is_none() {
+                return Ok(Answer::missing_group(&group));
+            }
             if tx.execute(
                 "DELETE FROM schedules WHERE group_name=?1 AND name=?2",
                 params![group, name],
             )? == 0
             {
-                return Ok(Answer::missing());
+                return Ok(if aws_lifecycle {
+                    Answer::missing_schedule(&name)
+                } else {
+                    Answer::missing()
+                });
             }
             Ok(Answer::ok(json!({})))
         }
         Mutation::PutGroup { name, arn, tags } => {
+            if aws_lifecycle && name == "default" {
+                return Ok(Answer::invalid(
+                    "This operation cannot be performed on schedule group default.",
+                ));
+            }
             if tx.execute(
                 "INSERT OR IGNORE INTO groups VALUES(?1,?2,?3,?4)",
                 params![name, arn, time, serde_json::to_string(&tags)?],
             )? == 0
             {
-                return Ok(Answer::conflict(format!(
-                    "Schedule group {name} already exists."
-                )));
+                let reason = if !aws_lifecycle || tags.is_empty() {
+                    format!("Schedule group {name} already exists.")
+                } else {
+                    format!("Schedule group {arn} was modified concurrently.")
+                };
+                return Ok(Answer::conflict(reason));
             }
             Ok(Answer::ok(json!({"ScheduleGroupArn":arn})))
         }
         Mutation::DeleteGroup { name } => {
             if name == "default" {
-                return Ok(Answer::invalid(
-                    "The default schedule group cannot be deleted",
-                ));
+                return Ok(Answer::invalid(if aws_lifecycle {
+                    "This operation cannot be performed on schedule group default."
+                } else {
+                    "The default schedule group cannot be deleted"
+                }));
             }
             if aws_lifecycle {
-                let changed = tx.execute(
-                    "INSERT OR IGNORE INTO deleting_groups SELECT name,?2 FROM groups WHERE name=?1",
-                    params![name,time],
-                )?;
-                if changed != 0 {
-                    return Ok(Answer::ok(json!({})));
+                if group_status(tx, &name)?.is_none() {
+                    return Ok(Answer::missing_group(&name));
                 }
-                let pending = tx.query_row(
-                    "SELECT EXISTS(SELECT 1 FROM deleting_groups WHERE name=?1)",
-                    [&name],
-                    |r| r.get::<_, bool>(0),
+                tx.execute(
+                    "INSERT OR IGNORE INTO deleting_groups VALUES (?1,?2)",
+                    params![name, time],
                 )?;
-                return Ok(if pending {
-                    Answer::conflict(format!("Schedule group {name} is being deleted."))
-                } else {
-                    Answer::missing()
-                });
+                return Ok(Answer::ok(json!({})));
             }
             if tx.execute("DELETE FROM groups WHERE name=?1", [&name])? == 0 {
                 return Ok(Answer::missing());
@@ -503,7 +529,11 @@ fn mutate(
                 })
                 .optional()?
             else {
-                return Ok(Answer::missing());
+                return Ok(if aws_lifecycle {
+                    Answer::missing_group(group_name(&arn))
+                } else {
+                    Answer::missing()
+                });
             };
             let mut current: Vec<Tag> = serde_json::from_str(&raw)?;
             current.retain(|tag| {
@@ -521,6 +551,20 @@ fn mutate(
             Ok(Answer::ok(json!({})))
         }
     }
+}
+
+pub fn group_name(arn: &str) -> &str {
+    arn.rsplit('/').next().unwrap_or(arn)
+}
+
+pub fn group_status(db: &Connection, name: &str) -> Result<Option<bool>> {
+    Ok(db
+        .query_row(
+            "SELECT EXISTS(SELECT 1 FROM deleting_groups WHERE name=?1) FROM groups WHERE name=?1",
+            [name],
+            |row| row.get(0),
+        )
+        .optional()?)
 }
 
 const GROUP_DELETE_DELAY_MS: i64 = 250;
@@ -835,15 +879,15 @@ fn finish(
     Ok(())
 }
 
-pub async fn has_work(db: &Database) -> Result<bool> {
+pub async fn work_due(db: &Database) -> Result<(bool, bool)> {
     db.run(|conn| {
         let time = now();
         Ok(conn.query_row(
             "SELECT EXISTS(SELECT 1 FROM schedules WHERE next_at <= ?1)
-        OR EXISTS(SELECT 1 FROM runs WHERE outcome IS NULL AND available <= ?1)
-        OR EXISTS(SELECT 1 FROM deleting_groups WHERE requested <= ?2)",
+        OR EXISTS(SELECT 1 FROM runs WHERE outcome IS NULL AND available <= ?1),
+        EXISTS(SELECT 1 FROM deleting_groups WHERE requested <= ?2)",
             params![time, time.saturating_sub(GROUP_DELETE_DELAY_MS)],
-            |r| r.get(0),
+            |r| Ok((r.get(0)?, r.get(1)?)),
         )?)
     })
     .await

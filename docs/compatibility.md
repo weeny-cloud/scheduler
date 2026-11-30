@@ -4,7 +4,7 @@ The service implements the Scheduler REST JSON management protocol. Set the SDK 
 
 | API | Supported behavior |
 | --- | --- |
-| CreateSchedule, UpdateSchedule, GetSchedule, DeleteSchedule | Named schedules in `default` or an explicit group. PUT replaces optional fields with supplied values or defaults. An existing schedule name conflicts on create even with the original `ClientToken`. Update and delete use a durable, principal-scoped token for 24 hours. |
+| CreateSchedule, UpdateSchedule, GetSchedule, DeleteSchedule | Named schedules in `default` or an explicit group. PUT replaces optional fields with supplied values or defaults. An existing schedule name conflicts on create even with the original `ClientToken`. Repeating an update applies its fields again. Repeating a delete on an absent resource returns `ResourceNotFoundException` even with the same token. |
 | ListSchedules | `GroupName`, `NamePrefix`, `State`, `MaxResults`, and `NextToken`. |
 | CreateScheduleGroup, GetScheduleGroup, DeleteScheduleGroup, ListScheduleGroups | Default group, prefix filtering and pagination, name conflicts on repeated creates, and cascading deletion. A deleting group remains visible as `DELETING` until its schedules and the group are removed. |
 | TagResource, UntagResource, ListTagsForResource | Tags on schedule groups. Tag names are case-sensitive. |

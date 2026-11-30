@@ -571,6 +571,9 @@ impl Page {
 fn read(conn: &Connection, query: Query) -> Result<Answer> {
     match query {
         Query::Schedule { group, name } => {
+            if store::group_status(conn, &group)?.is_none() {
+                return Ok(Answer::missing_group(&group));
+            }
             let raw = conn
                 .query_row(
                     "SELECT schedule FROM schedules WHERE group_name=?1 AND name=?2",
@@ -583,7 +586,7 @@ fn read(conn: &Connection, query: Query) -> Result<Answer> {
                     serde_json::from_str(&raw)?,
                     false,
                 )?),
-                None => Answer::missing(),
+                None => Answer::missing_schedule(&name),
             })
         }
         Query::Group { name } => Ok(conn
@@ -600,16 +603,16 @@ fn read(conn: &Connection, query: Query) -> Result<Answer> {
                 },
             )
             .optional()?
-            .unwrap_or_else(Answer::missing)),
+            .unwrap_or_else(|| Answer::missing_group(&name))),
         Query::Tags { arn } => {
             let raw = conn
-                .query_row("SELECT tags FROM groups WHERE arn=?1", [arn], |r| {
+                .query_row("SELECT tags FROM groups WHERE arn=?1", [&arn], |r| {
                     r.get::<_, String>(0)
                 })
                 .optional()?;
             Ok(match raw {
                 Some(tags) => Answer::ok(json!({"Tags":serde_json::from_str::<Value>(&tags)?})),
-                None => Answer::missing(),
+                None => Answer::missing_group(store::group_name(&arn)),
             })
         }
         Query::ListGroups { page } => {
@@ -627,6 +630,11 @@ fn read(conn: &Connection, query: Query) -> Result<Answer> {
             Ok(page.finish("ScheduleGroups", rows))
         }
         Query::ListSchedules { page, group, state } => {
+            if let Some(group) = &group
+                && store::group_status(conn, group)?.is_none()
+            {
+                return Ok(Answer::missing_group(group));
+            }
             let label = state.map(|s| {
                 if s == model::State::Enabled {
                     "ENABLED"
