@@ -71,6 +71,7 @@ async fn send(client: &reqwest::Client, config: &Config, job: &Work) -> Delivery
     }
     match model::target_kind(&job.target.arn) {
         Ok(TargetKind::Queue) => send_sqs(client, config, job).await,
+        Ok(TargetKind::EventBus) => send_events(client, config, job).await,
         Ok(kind) => send_native(client, config, job, kind).await,
         Err(_) => rejected("Invalid saved target ARN"),
     }
@@ -123,7 +124,9 @@ async fn send_native(
                 "Worker",
             )
         }
-        TargetKind::Queue => unreachable!("SQS is dispatched separately"),
+        TargetKind::Queue | TargetKind::EventBus => {
+            unreachable!("AWS targets are dispatched separately")
+        }
     };
     let Some(timeout) = request_timeout(job) else {
         return DeliveryResult::Expired;
@@ -167,6 +170,94 @@ fn transient_http(status: reqwest::StatusCode) -> bool {
     status.is_server_error() || matches!(status.as_u16(), 408 | 429)
 }
 
+async fn send_events(client: &reqwest::Client, config: &Config, job: &Work) -> DeliveryResult {
+    let Some(bus) = config
+        .roles
+        .get(&job.target.role_arn)
+        .and_then(|role| role.event_buses.get(&job.target.arn))
+    else {
+        return rejected("EventBridge bus is no longer granted to the execution role");
+    };
+    let Some(parameters) = &job.target.event_bridge_parameters else {
+        return rejected("Missing saved EventBridge parameters");
+    };
+    let Some((region, _)) = model::event_bus_arn(&job.target.arn) else {
+        return rejected("Invalid saved event bus ARN");
+    };
+    let detail = render_input(job, config, &scheduled_time(job));
+    let body = json!({"Entries":[{
+        "EventBusName":job.target.arn,
+        "Source":parameters.source,
+        "DetailType":parameters.detail_type,
+        "Detail":detail,
+        "Time":job.scheduled as f64 / 1000.0,
+    }]})
+    .to_string();
+    let Ok(headers) = auth::sign_json(
+        &bus.url,
+        &bus.credentials,
+        region,
+        "events",
+        "AWSEvents.PutEvents",
+        body.as_bytes(),
+    ) else {
+        return rejected("Invalid EventBridge signing configuration");
+    };
+    let Some(timeout) = request_timeout(job) else {
+        return DeliveryResult::Expired;
+    };
+    let mut response = match client
+        .post(bus.url.clone())
+        .timeout(timeout)
+        .headers(headers)
+        .body(body)
+        .send()
+        .await
+    {
+        Ok(response) => response,
+        Err(error) => return transport_error("EventBridge", error),
+    };
+    let status = response.status();
+    if transient_http(status) {
+        return retry(
+            "EventBridge request failed temporarily",
+            status.as_u16() != 429,
+        );
+    }
+    if !status.is_success() {
+        return rejected(&format!("EventBridge returned HTTP {}", status.as_u16()));
+    }
+    let mut bytes = Vec::new();
+    let value = loop {
+        match response.chunk().await {
+            Ok(Some(chunk)) if bytes.len() + chunk.len() <= 65_536 => {
+                bytes.extend_from_slice(&chunk)
+            }
+            Ok(None) => break serde_json::from_slice::<Value>(&bytes).ok(),
+            _ => break None,
+        }
+    };
+    if let Some(value) = value {
+        let entry = &value["Entries"][0];
+        if let Some(id) = entry["EventId"]
+            .as_str()
+            .filter(|id| !id.is_empty() && id.len() <= 128)
+        {
+            return DeliveryResult::Accepted {
+                message_id: id.into(),
+            };
+        }
+        if let Some(code) = entry["ErrorCode"].as_str() {
+            return if matches!(code, "InternalFailure" | "ThrottlingException") {
+                retry("EventBridge entry failed temporarily", false)
+            } else {
+                rejected("EventBridge rejected the event entry")
+            };
+        }
+    }
+    retry("EventBridge response lacked a publish result", true)
+}
+
 async fn send_sqs(client: &reqwest::Client, config: &Config, job: &Work) -> DeliveryResult {
     let arn = if job.dead_letter {
         &job.target
@@ -201,7 +292,14 @@ async fn send_sqs(client: &reqwest::Client, config: &Config, job: &Work) -> Deli
     let Some(credentials) = &role.credentials else {
         return rejected("Missing outgoing SQS credentials");
     };
-    let headers = match auth::sign_queue(&endpoint, credentials, region, "SendMessage", &body) {
+    let headers = match auth::sign_json(
+        &endpoint,
+        credentials,
+        region,
+        "sqs",
+        "AmazonSQS.SendMessage",
+        &body,
+    ) {
         Ok(headers) => headers,
         Err(_) => return rejected("Invalid outgoing SQS credentials"),
     };

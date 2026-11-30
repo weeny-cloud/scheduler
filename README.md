@@ -1,6 +1,6 @@
 # Weeny Scheduler
 
-Run delayed and recurring workloads on Linux using the AWS EventBridge Scheduler API. Send to SQS, call an HTTPS endpoint, or run a named Linux job on a worker. AWS CLI and SDK clients keep their Scheduler calls and use your endpoint, region, and credentials. The MIT-licensed Rust service runs as a single process or as three voting members.
+Run delayed and recurring workloads on Linux using the AWS EventBridge Scheduler API. Send to SQS, publish to an EventBridge bus, call an HTTPS endpoint, or run a named Linux job on a worker. AWS CLI and SDK clients keep their Scheduler calls and use your endpoint, region, and credentials. The MIT-licensed Rust service runs as a single process or as three voting members.
 
 In the [matched Linux benchmark](bench/results/README.md), the three-voter Scheduler delivered a 1,000-job burst at **1.11 s p99** and **36 MiB** peak memory including Queue. A separate leader-kill trial delivered all 100 jobs in **2.37 s**. Those trials used one ARM64 Linux VM.
 

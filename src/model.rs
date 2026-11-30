@@ -24,18 +24,20 @@ pub struct Principal {
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Role {
-    pub credentials: Option<QueueCredentials>,
+    pub credentials: Option<AwsCredentials>,
     #[serde(default)]
     pub queues: BTreeMap<String, Queue>,
     #[serde(default)]
     pub https_targets: BTreeMap<String, HttpsTarget>,
     #[serde(default)]
     pub process_targets: BTreeMap<String, ProcessTarget>,
+    #[serde(default)]
+    pub event_buses: BTreeMap<String, EventBus>,
 }
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
-pub struct QueueCredentials {
+pub struct AwsCredentials {
     pub access_key: String,
     pub secret_key: String,
     pub session_token: Option<String>,
@@ -70,11 +72,25 @@ pub struct ProcessTarget {
     pub token: String,
 }
 
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct EventBus {
+    pub url: reqwest::Url,
+    pub credentials: AwsCredentials,
+}
+
+pub fn event_bus_arn(arn: &str) -> Option<(&str, &str)> {
+    let (region, account, resource) = split_target_arn(arn.strip_prefix("arn:aws:events:")?)?;
+    let name = resource.strip_prefix("event-bus/")?;
+    (valid_region(region) && is_account(account) && valid_name(name)).then_some((region, account))
+}
+
 #[derive(PartialEq, Eq)]
 pub enum TargetKind {
     Queue,
     Https,
     Process,
+    EventBus,
 }
 
 pub fn target_kind(arn: &str) -> Result<TargetKind> {
@@ -94,6 +110,9 @@ pub fn target_kind(arn: &str) -> Result<TargetKind> {
             "process" => Ok(TargetKind::Process),
             _ => anyhow::bail!("unknown Weeny target type"),
         };
+    }
+    if event_bus_arn(arn).is_some() {
+        return Ok(TargetKind::EventBus);
     }
     queue_arn(arn)?;
     Ok(TargetKind::Queue)
@@ -208,6 +227,25 @@ impl Config {
                     "worker token must contain at least 32 printable non-space bytes"
                 );
             }
+            for (arn, target) in &role.event_buses {
+                let url = &target.url;
+                ensure!(
+                    event_bus_arn(arn).is_some_and(|(region, _)| region == self.region),
+                    "EventBridge target must be in Scheduler's region"
+                );
+                ensure!(
+                    valid_url(url)
+                        && matches!(url.scheme(), "http" | "https")
+                        && url.path() == "/"
+                        && url.query().is_none(),
+                    "invalid EventBridge endpoint"
+                );
+                ensure!(
+                    valid_access_key(&target.credentials.access_key)
+                        && !target.credentials.secret_key.is_empty(),
+                    "invalid EventBridge credentials"
+                );
+            }
             for (arn, q) in &role.queues {
                 let (region, account, name) = queue_arn(arn)?;
                 let url = reqwest::Url::parse(&q.url)?;
@@ -266,6 +304,10 @@ impl Config {
             TargetKind::Https => ensure!(
                 role.https_targets.contains_key(&target.arn),
                 "HTTPS target is not granted to this execution role"
+            ),
+            TargetKind::EventBus => ensure!(
+                role.event_buses.contains_key(&target.arn),
+                "EventBridge bus is not granted to this execution role"
             ),
             TargetKind::Process => ensure!(
                 role.process_targets.contains_key(&target.arn),
@@ -410,9 +452,18 @@ pub struct Target {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub sqs_parameters: Option<SqsParameters>,
     #[serde(skip_serializing_if = "Option::is_none")]
+    pub event_bridge_parameters: Option<EventBridgeParameters>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub dead_letter_config: Option<DeadLetterConfig>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub retry_policy: Option<RetryPolicy>,
+}
+
+#[derive(Clone, Deserialize, Serialize)]
+#[serde(rename_all = "PascalCase", deny_unknown_fields)]
+pub struct EventBridgeParameters {
+    pub source: String,
+    pub detail_type: String,
 }
 
 #[derive(Clone, Deserialize, Serialize)]
@@ -539,6 +590,36 @@ impl Target {
             ensure!(
                 self.sqs_parameters.is_none(),
                 "SqsParameters requires an SQS target"
+            );
+        }
+        if kind == TargetKind::EventBus {
+            let parameters = self
+                .event_bridge_parameters
+                .as_ref()
+                .ok_or_else(|| anyhow::anyhow!("EventBridgeParameters are required"))?;
+            ensure!(
+                (1..=256).contains(&parameters.source.len())
+                    && !parameters.source.starts_with("aws.")
+                    && parameters
+                        .source
+                        .bytes()
+                        .all(|b| b.is_ascii_alphanumeric() || b"/._-".contains(&b)),
+                "invalid EventBridge source"
+            );
+            ensure!(
+                (1..=128).contains(&parameters.detail_type.len()),
+                "invalid EventBridge detail type"
+            );
+            if let Some(input) = &self.input {
+                ensure!(
+                    serde_json::from_str::<serde_json::Value>(input).is_ok_and(|v| v.is_object()),
+                    "EventBridge target Input must be a JSON object"
+                );
+            }
+        } else {
+            ensure!(
+                self.event_bridge_parameters.is_none(),
+                "EventBridgeParameters require an event bus"
             );
         }
         if let Some(input) = &self.input {
