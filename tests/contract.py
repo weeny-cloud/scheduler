@@ -103,6 +103,23 @@ def run(scheduler, sqs, role, queue_arn, queue_url, fifo_arn=None, fifo_url=None
             assert stored["Target"]["RetryPolicy"] == {
                 "MaximumEventAgeInSeconds": 86400, "MaximumRetryAttempts": 185,
             }
+            if weeny:
+                expired = dict(schedule, EndDate=dt.datetime.now(dt.timezone.utc) - dt.timedelta(minutes=2))
+                for operation, request in (
+                    (scheduler.create_schedule, dict(expired, Name="expired-" + name)),
+                    (scheduler.update_schedule, expired),
+                ):
+                    try:
+                        operation(**request)
+                    except ClientError as exc:
+                        assert exc.response["Error"]["Code"] == "ValidationException"
+                        assert exc.response["Error"]["Message"] == (
+                            "The StartDate you specify must come before the EndDate."
+                        )
+                    else:
+                        raise AssertionError("accepted a recurring schedule with a past EndDate")
+                missing(scheduler.get_schedule, Name="expired-" + name, GroupName=group)
+                assert "EndDate" not in scheduler.get_schedule(Name=name, GroupName=group)
             listed = scheduler.list_schedules(GroupName=group, NamePrefix=name, State="DISABLED")
             assert [item["Name"] for item in listed["Schedules"]] == [name]
             first_edit = dict(schedule, Description="first", ClientToken=f"{prefix}-{name}-edit")
